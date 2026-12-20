@@ -221,10 +221,12 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
                         val amount = if (sharpenBlocked == null) sharpen.amount else 0f
                         val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
-                        Transcoder(ctx).run(uri, tmp, quality.mbps * 1_000_000, amount, col) {
+                        val tc = Transcoder(ctx)
+                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col) {
                             progress = it * 0.97f
                             FrameService.progress(ctx, "جاري التجهيز ${(it * 97).toInt()}%", (it * 97).toInt())
                         }
+                        tc.note?.let { error = it }
                         busy = "جاري ترتيب الحاوية…"
                         try { Remuxer.remux(tmp, out, opt) }
                         catch (e: Exception) {

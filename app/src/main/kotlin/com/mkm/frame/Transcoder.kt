@@ -18,7 +18,31 @@ import java.nio.ByteBuffer
  */
 class Transcoder(private val ctx: Context) {
 
+    /** Notes about which fallback was used, shown to the user. */
+    var note: String? = null; private set
+
+    /**
+     * Tries the full pipeline first; if the phone's codecs produce nothing, retries without
+     * B-frames, then without the GPU stage (no sharpening/colour), so the user still gets a file.
+     */
     fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, progress: (Float) -> Unit) {
+        note = null
+        val errors = mutableListOf<String>()
+        val plans = listOf(Triple(true, sharpen, color), Triple(false, sharpen, color), Triple(false, 0f, 0f)).distinct()
+        for ((i, p) in plans.withIndex()) {
+            try {
+                attempt(uri, out, bitrate, p.second, p.third, maxLongSide, p.first, progress)
+                if (i == 2 && (sharpen > 0f || color > 0f)) note = "تعذر تحسين الحدة/الألوان على هذا المقطع، فجُهّز بدونها"
+                return
+            } catch (e: Throwable) {
+                errors += "${i + 1}: ${e.javaClass.simpleName} ${e.message ?: ""}".trim()
+                out.delete()
+            }
+        }
+        throw IllegalStateException(errors.joinToString(" | "))
+    }
+
+    private fun attempt(uri: Uri, out: File, bitrate: Int, sharpen: Float, color: Float, maxLongSide: Int, bFrames: Boolean, progress: (Float) -> Unit) {
         val vEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         val aEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         var decoder: MediaCodec? = null
@@ -63,12 +87,12 @@ class Transcoder(private val ctx: Context) {
             }
             // B-frames store only what changes between frames → better detail at the same bitrate.
             // Not every encoder accepts them: fall back to the plain setup if configure fails.
-            encoder = try {
-                MediaCodec.createByCodecName(encName).apply {
-                    configure(MediaFormat(encFmt).apply { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 2) }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                }
+            encoder = MediaCodec.createByCodecName(encName)
+            try {
+                encoder.configure(if (bFrames) MediaFormat(encFmt).apply { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 2) } else encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (e: Exception) {
-                MediaCodec.createByCodecName(encName).apply { configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
+                encoder.reset()
+                encoder.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
             val surface = encoder.createInputSurface()
             encoder.start()
@@ -77,7 +101,7 @@ class Transcoder(private val ctx: Context) {
             decoder = MediaCodec.createDecoderByType(inFmt.getString(MediaFormat.KEY_MIME)!!).apply { configure(inFmt, decoderOut, null, 0); start() }
 
             muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            var muxV = -1; var muxA = -1; var started = false; var frames = 0
+            var muxV = -1; var muxA = -1; var started = false; var frames = 0; var decoded = 0; var lastOut = System.currentTimeMillis()
             val aBuf = ByteBuffer.allocate(1 shl 20); val aInfo = MediaCodec.BufferInfo()
             var audioDone = aIdx == null
 
@@ -107,15 +131,20 @@ class Transcoder(private val ctx: Context) {
                     if (o >= 0) {
                         val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                         // Rendering to the encoder surface keeps this frame's original timestamp.
-                        val render = info.size > 0
+                        // Some decoders report size 0 for surface output: render every non-EOS buffer.
+                        val render = !eos || info.size > 0
                         decoder.releaseOutputBuffer(o, render)
-                        if (render) sharp?.drawFrame(info.presentationTimeUs)
+                        if (render) { decoded++; sharp?.drawFrame(info.presentationTimeUs) }
                         if (eos) { encoder.signalEndOfInputStream(); decDone = true }
                     }
                 }
                 while (true) {
                     val e = encoder.dequeueOutputBuffer(info, if (decDone) 10_000 else 0)
-                    if (e == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                    if (e == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        if (System.currentTimeMillis() - lastOut > 15_000) throw IllegalStateException("المشفّر توقف (فُك $decoded إطار، خرج $frames)")
+                        break
+                    }
+                    lastOut = System.currentTimeMillis()
                     if (e == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         muxV = muxer.addTrack(encoder.outputFormat)
                         if (aIdx != null) muxA = muxer.addTrack(aEx.getTrackFormat(aIdx))
@@ -135,7 +164,7 @@ class Transcoder(private val ctx: Context) {
                 }
             }
             if (muxA >= 0) writeAudioUntil(Long.MAX_VALUE)
-            if (frames == 0) throw IllegalStateException("مشفّر الجوال لم يُخرج أي إطار")
+            if (frames == 0) throw IllegalStateException("المشفّر لم يُخرج أي إطار (فُك $decoded إطار، مسار GPU=${sharp != null}, ${w}x$h دوران $rotation)")
             muxer.stop()
         } finally {
             runCatching { decoder?.stop() }; runCatching { decoder?.release() }
