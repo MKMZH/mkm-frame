@@ -25,13 +25,13 @@ class Transcoder(private val ctx: Context) {
      * Tries the full pipeline first; if the phone's codecs produce nothing, retries without
      * B-frames, then without the GPU stage (no sharpening/colour), so the user still gets a file.
      */
-    fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, progress: (Float) -> Unit) {
+    fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, trimStartUs: Long = 0, trimEndUs: Long = Long.MAX_VALUE, progress: (Float) -> Unit) {
         note = null
         val errors = mutableListOf<String>()
         val plans = listOf(Triple(true, sharpen, color), Triple(false, sharpen, color), Triple(false, 0f, 0f)).distinct()
         for ((i, p) in plans.withIndex()) {
             try {
-                attempt(uri, out, bitrate, p.second, p.third, maxLongSide, p.first, progress)
+                attempt(uri, out, bitrate, p.second, p.third, maxLongSide, p.first, trimStartUs, trimEndUs, progress)
                 if (i == 2 && (sharpen > 0f || color > 0f)) note = "تعذر تحسين الحدة/الألوان على هذا المقطع، فجُهّز بدونها"
                 return
             } catch (e: Throwable) {
@@ -42,7 +42,7 @@ class Transcoder(private val ctx: Context) {
         throw IllegalStateException(errors.joinToString(" | "))
     }
 
-    private fun attempt(uri: Uri, out: File, bitrate: Int, sharpen: Float, color: Float, maxLongSide: Int, bFrames: Boolean, progress: (Float) -> Unit) {
+    private fun attempt(uri: Uri, out: File, bitrate: Int, sharpen: Float, color: Float, maxLongSide: Int, bFrames: Boolean, trimStartUs: Long, trimEndUs: Long, progress: (Float) -> Unit) {
         val vEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         val aEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         var decoder: MediaCodec? = null
@@ -60,6 +60,10 @@ class Transcoder(private val ctx: Context) {
             val rotation = if (inFmt.containsKey(MediaFormat.KEY_ROTATION)) inFmt.getInteger(MediaFormat.KEY_ROTATION) else 0
             val fps = if (inFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) runCatching { inFmt.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrElse { inFmt.getFloat(MediaFormat.KEY_FRAME_RATE).toInt() } else 120
 
+            // HDR (HLG / HDR10 / HDR10+): keep it as 10-bit HDR — but only on the direct path,
+            // because the GPU stage works in 8-bit and would flatten it.
+            val transfer = if (inFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) inFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else 0
+            val srcHdr = transfer == MediaFormat.COLOR_TRANSFER_ST2084 || transfer == MediaFormat.COLOR_TRANSFER_HLG
             // Output size: keep the source unless it is bigger than 4K (e.g. 8K), then scale down to fit.
             // The decoder applies the rotation tag when it renders to a surface, so frames arrive
             // upright: encode them at the upright (display) size and write no rotation tag.
@@ -68,10 +72,18 @@ class Transcoder(private val ctx: Context) {
             val ow = ((dw * scale).toInt() / 2) * 2
             val oh = ((dh * scale).toInt() / 2) * 2
             val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
-            val encName = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { ci ->
+            val needsGpu = sharpen > 0f || color > 0f || ow != dw || oh != dh
+            val hdrProfile = when (transfer) {
+                MediaFormat.COLOR_TRANSFER_ST2084 -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                else -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            }
+            val encInfo = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { ci ->
                 ci.isEncoder && ci.supportedTypes.any { it.equals(mime, true) } &&
                     runCatching { ci.getCapabilitiesForType(mime).videoCapabilities.areSizeAndRateSupported(ow, oh, fps.toDouble()) }.getOrDefault(false)
-            }?.name ?: throw IllegalStateException("مشفّر الجوال لا يدعم HEVC بدقة ${ow}×$oh و$fps إطار")
+            } ?: throw IllegalStateException("مشفّر الجوال لا يدعم HEVC بدقة ${ow}×$oh و$fps إطار")
+            val encName = encInfo.name
+            val keepHdr = srcHdr && !needsGpu && encInfo.getCapabilitiesForType(mime).profileLevels.any { it.profile == hdrProfile }
+            if (srcHdr && !keepHdr) note = "المقطع HDR وتحوّل لألوان عادية (${if (needsGpu) "بسبب التصغير أو تحسين الصورة" else "المشفّر لا يدعم HDR"})"
 
             val encFmt = MediaFormat.createVideoFormat(mime, ow, oh).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -79,10 +91,11 @@ class Transcoder(private val ctx: Context) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2) // fewer key frames → more bits left for detail
-                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                setInteger(MediaFormat.KEY_PROFILE, if (keepHdr) hdrProfile else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                if (keepHdr && inFmt.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)) setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, inFmt.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO))
                 setInteger(MediaFormat.KEY_PRIORITY, 1)          // not real-time: may run as fast as possible
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, if (inFmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) inFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) else MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, if (inFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) inFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, if (keepHdr) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, if (keepHdr) transfer else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, if (inFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) inFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) else MediaFormat.COLOR_RANGE_LIMITED)
             }
             // B-frames store only what changes between frames → better detail at the same bitrate.
@@ -96,9 +109,15 @@ class Transcoder(private val ctx: Context) {
             }
             val surface = encoder.createInputSurface()
             encoder.start()
-            if (sharpen > 0f || color > 0f || ow != dw || oh != dh) sharp = GlSharpener(surface, dw, dh, ow, oh, sharpen, color)
+            if (needsGpu) sharp = GlSharpener(surface, dw, dh, ow, oh, sharpen, color)
             val decoderOut = sharp?.decoderSurface ?: surface
-            decoder = MediaCodec.createDecoderByType(inFmt.getString(MediaFormat.KEY_MIME)!!).apply { configure(inFmt, decoderOut, null, 0); start() }
+            val decFmt = MediaFormat(inFmt).apply {
+                if (keepHdr && android.os.Build.VERSION.SDK_INT >= 31) setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, transfer)
+            }
+            decoder = MediaCodec.createDecoderByType(inFmt.getString(MediaFormat.KEY_MIME)!!).apply { configure(decFmt, decoderOut, null, 0); start() }
+            // Trim: start from the key frame before the cut, drop frames before it, stop after the end.
+            if (trimStartUs > 0) { vEx.seekTo(trimStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC); aEx.seekTo(trimStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC) }
+            val spanUs = (minOf(durUs, trimEndUs) - trimStartUs).coerceAtLeast(1)
 
             muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             var muxV = -1; var muxA = -1; var started = false; var frames = 0; var decoded = 0; var lastOut = System.currentTimeMillis()
@@ -106,9 +125,11 @@ class Transcoder(private val ctx: Context) {
             var audioDone = aIdx == null
 
             fun writeAudioUntil(ptsUs: Long) {
-                while (!audioDone && aEx.sampleTime in 0..ptsUs) {
+                while (!audioDone && aEx.sampleTime in 0..(ptsUs + trimStartUs)) {
+                    if (aEx.sampleTime >= trimEndUs) { audioDone = true; break }
+                    if (aEx.sampleTime < trimStartUs) { aEx.advance(); continue }
                     aInfo.size = aEx.readSampleData(aBuf, 0); if (aInfo.size < 0) { audioDone = true; break }
-                    aInfo.offset = 0; aInfo.presentationTimeUs = aEx.sampleTime
+                    aInfo.offset = 0; aInfo.presentationTimeUs = aEx.sampleTime - trimStartUs
                     aInfo.flags = if (aEx.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     muxer.writeSampleData(muxA, aBuf, aInfo)
                     if (!aEx.advance()) audioDone = true
@@ -122,7 +143,7 @@ class Transcoder(private val ctx: Context) {
                     val i = decoder.dequeueInputBuffer(10_000)
                     if (i >= 0) {
                         val n = vEx.readSampleData(decoder.getInputBuffer(i)!!, 0)
-                        if (n < 0) { decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
+                        if (n < 0 || vEx.sampleTime > trimEndUs + 500_000) { decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
                         else { decoder.queueInputBuffer(i, 0, n, vEx.sampleTime, 0); vEx.advance() }
                     }
                 }
@@ -132,7 +153,8 @@ class Transcoder(private val ctx: Context) {
                         val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                         // Rendering to the encoder surface keeps this frame's original timestamp.
                         // Some decoders report size 0 for surface output: render every non-EOS buffer.
-                        val render = !eos || info.size > 0
+                        val inWindow = info.presentationTimeUs >= trimStartUs && info.presentationTimeUs <= trimEndUs
+                        val render = (!eos || info.size > 0) && inWindow
                         decoder.releaseOutputBuffer(o, render)
                         if (render) { decoded++; sharp?.drawFrame(info.presentationTimeUs) }
                         if (eos) { encoder.signalEndOfInputStream(); decDone = true }
@@ -155,15 +177,17 @@ class Transcoder(private val ctx: Context) {
                     val buf = encoder.getOutputBuffer(e)!!
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
                     if (info.size > 0 && started) {
+                        info.presentationTimeUs -= trimStartUs
+                        if (info.presentationTimeUs < 0) info.presentationTimeUs = 0
                         muxer.writeSampleData(muxV, buf, info); frames++
                         writeAudioUntil(info.presentationTimeUs)
-                        if (durUs > 0) progress((info.presentationTimeUs.toFloat() / durUs).coerceIn(0f, 1f))
+                        progress((info.presentationTimeUs.toFloat() / spanUs).coerceIn(0f, 1f))
                     }
                     encoder.releaseOutputBuffer(e, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { encDone = true; break }
                 }
             }
-            if (muxA >= 0) writeAudioUntil(Long.MAX_VALUE)
+            if (muxA >= 0) writeAudioUntil(trimEndUs - trimStartUs)
             if (frames == 0) throw IllegalStateException("المشفّر لم يُخرج أي إطار (فُك $decoded إطار، مسار GPU=${sharp != null}, ${w}x$h دوران $rotation)")
             muxer.stop()
         } finally {

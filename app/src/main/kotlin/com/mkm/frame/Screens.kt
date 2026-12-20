@@ -134,20 +134,24 @@ fun HomeV2(vm: FrameViewModel, openHistory: () -> Unit) {
                                 Chip(if (long >= 7680) "8K" else if (long >= 3840) "4K" else "${minOf(v.width, v.height)}p", UiGood)
                                 Chip("${Math.round(v.fps)} إطار", UiAccent)
                                 Chip("${Math.round(v.bitrateMbps)} Mbps", if (v.bitrateMbps > 40) UiWarn else UiMuted)
+                                if (vm.isHdr) Chip("HDR", UiWarn)
                             }
                         }
                     }
                     Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(vm.sourceName, color = UiText, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("%.0f ث · %.0f MB".format(vm.durationSec, (r?.sizeBytes ?: 0) / 1048576.0), color = UiMuted, fontSize = 12.sp)
+                            Text((if (vm.trimmed) "%.0f ث من %.0f ث (مقصوص)" .format(vm.effectiveSec, vm.durationSec) else "%.0f ث".format(vm.durationSec)) +
+                                " · %.0f MB".format((r?.sizeBytes ?: 0) / 1048576.0), color = UiMuted, fontSize = 12.sp)
                         }
                         TextButton(onClick = { picker.launch(arrayOf("video/*")) }) { Text("تغيير", color = UiAccent) }
                     }
                 }
                 if (vm.isOver4k) Notice("مقطعك 8K — بيتحول إلى 4K أحدّ من تصوير 4K العادي.", UiAccent)
+                if (vm.isHdr) Notice("مقطعك HDR — بيبقى HDR بألوانه وإضاءته القوية.", UiWarn)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Tile(Icons.Default.MusicNote, "الصوت", if (vm.soundUri != null) vm.soundName else "صوت المقطع الأصلي", Modifier.weight(1f)) { sheet = "sound" }
+                    Tile(Icons.Default.MusicNote, "الصوت", if (vm.soundUri != null) vm.soundName else "الأصلي", Modifier.weight(1f)) { sheet = "sound" }
+                    Tile(Icons.Default.ContentCut, "قص", if (vm.trimmed) "%.0f ث".format(vm.effectiveSec) else "كامل", Modifier.weight(1f)) { sheet = "trim" }
                     Tile(Icons.Default.Tune, "الجودة", vm.qualityLabel, Modifier.weight(1f)) { sheet = "quality" }
                 }
             }
@@ -159,7 +163,7 @@ fun HomeV2(vm: FrameViewModel, openHistory: () -> Unit) {
 
     if (sheet != null) ModalBottomSheet(onDismissRequest = { vm.stopPreview(); sheet = null }, containerColor = UiCard) {
         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (sheet == "sound") SoundSheet(vm) else QualitySheet(vm)
+            when (sheet) { "sound" -> SoundSheet(vm); "trim" -> TrimSheet(vm); else -> QualitySheet(vm) }
         }
     }
 }
@@ -205,6 +209,34 @@ private fun QualitySheet(vm: FrameViewModel) {
 }
 
 private fun fmt(ms: Long) = "%d:%02d".format(ms / 60000, (ms / 1000) % 60)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TrimSheet(vm: FrameViewModel) {
+    val total = (vm.durationSec * 1000).toLong().coerceAtLeast(1000)
+    var range by remember { mutableStateOf(vm.trimStartMs.toFloat()..(if (vm.trimEndMs > 0) vm.trimEndMs else total).toFloat()) }
+    var a by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var b by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(range.start) { delay(250); a = vm.frameAt(range.start.toLong()) }
+    LaunchedEffect(range.endInclusive) { delay(250); b = vm.frameAt(range.endInclusive.toLong()) }
+    Text("قص المقطع", color = UiText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        listOf("البداية" to a, "النهاية" to b).forEach { (label, bm) ->
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.fillMaxWidth().height(170.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black), contentAlignment = Alignment.Center) {
+                    bm?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) } ?: CircularProgressIndicator(Modifier.size(24.dp), color = UiAccent)
+                }
+                Text(label, color = UiMuted, fontSize = 12.sp)
+            }
+        }
+    }
+    RangeSlider(value = range, onValueChange = { range = it }, valueRange = 0f..total.toFloat(), onValueChangeFinished = {
+        vm.trimStartMs = range.start.toLong(); vm.trimEndMs = if (range.endInclusive >= total - 50) 0 else range.endInclusive.toLong()
+    })
+    Text("من ${fmt(range.start.toLong())} إلى ${fmt(range.endInclusive.toLong())} · المدة ${fmt((range.endInclusive - range.start).toLong())}", color = UiText, fontSize = 14.sp)
+    Text(if (vm.quality == Quality.ORIGINAL) "مع «الأصل بدون ضغط» القص يبدأ من أقرب نقطة مفتاحية قبل اختيارك (أقل من ثانية غالبًا)." else "القص دقيق بالإطار.", color = UiMuted, fontSize = 12.sp)
+    if (vm.trimmed) TextButton(onClick = { vm.resetTrim(); range = 0f..total.toFloat() }) { Text("إلغاء القص", color = UiBad) }
+}
 
 @Composable
 private fun SoundSheet(vm: FrameViewModel) {
@@ -374,8 +406,25 @@ fun HistoryV2(vm: FrameViewModel, close: () -> Unit) {
     Column(Modifier.fillMaxSize().background(UiBg).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "رجوع", tint = UiMuted) }
-            Text("السجل", color = UiText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("السجل", color = UiText, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
         }
+        LaunchedEffect(Unit) { vm.refreshStorage() }
+        var confirm by remember { mutableStateOf(false) }
+        vm.storage?.takeIf { it.count > 0 }?.let { st ->
+            Row(Modifier.padding(horizontal = 20.dp, vertical = 6.dp).fillMaxWidth().background(UiCard, RoundedCornerShape(14.dp)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Storage, null, tint = UiMuted); Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("الملفات المجهّزة", color = UiText, fontSize = 14.sp)
+                    Text("${st.count} ملف · %.0f MB في التنزيلات".format(st.bytes / 1048576.0), color = UiMuted, fontSize = 12.sp)
+                }
+                TextButton(onClick = { confirm = true }) { Text("تنظيف", color = UiAccent) }
+            }
+        }
+        if (confirm) AlertDialog(onDismissRequest = { confirm = false }, containerColor = UiCard,
+            title = { Text("حذف الملفات المجهّزة؟", color = UiText) },
+            text = { Text("بيحذف المقاطع اللي جهّزها التطبيق من مجلد التنزيلات ← MKM Frame. مقاطعك الأصلية ما تنلمس، والمنشورة في تيك توك تبقى.", color = UiMuted) },
+            confirmButton = { TextButton(onClick = { confirm = false; vm.cleanStorage() }) { Text("حذف", color = UiBad) } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("إلغاء") } })
         if (vm.history.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("ما فيه فحوصات للحين.\nبعد ما تنشر، افحص الرابط ويطلع هنا.", color = UiMuted, textAlign = TextAlign.Center)
         } else Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

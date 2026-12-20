@@ -84,11 +84,77 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     val sharpenBlocked: String? get() {
         val v = report?.video ?: return null
         return when {
-            v.color?.isHdr == true -> "مقطعك HDR — تحسين الحدة يحوّله لألوان عادية، فهو معطّل لهذا المقطع"
+            v.color?.isHdr == true -> "مقطعك HDR — الحدة والألوان متوقفة عشان يبقى HDR بإضاءته وألوانه"
             v.profile.contains("10-bit") -> "مقطعك 10-bit — تحسين الحدة معطّل لهذا المقطع"
             else -> null
         }
     }
+    val isHdr get() = report?.video?.color?.isHdr == true
+
+    // ---------- trim ----------
+    var trimStartMs by mutableStateOf(0L)
+    var trimEndMs by mutableStateOf(0L)      // 0 = until the end
+    val trimmed get() = trimStartMs > 0 || (trimEndMs > 0 && trimEndMs < (durationSec * 1000).toLong() - 50)
+    val effectiveSec get() = if (!trimmed) durationSec else ((if (trimEndMs > 0) trimEndMs else (durationSec * 1000).toLong()) - trimStartMs) / 1000.0
+    fun resetTrim() { trimStartMs = 0; trimEndMs = 0 }
+    /** A small frame at [ms] for the trim preview, shown upright. */
+    suspend fun frameAt(ms: Long): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
+        val u = sourceUri ?: return@withContext null
+        runCatching {
+            val m = android.media.MediaMetadataRetriever().apply { setDataSource(ctx, u) }
+            val rot = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val vw = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val vh = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            var b = m.getScaledFrameAtTime(ms * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 360)
+            m.release()
+            val portrait = if (rot % 180 != 0) vw > vh else vh > vw
+            if (b != null && (b.height > b.width) != portrait && rot != 0)
+                b = android.graphics.Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(rot.toFloat()) }, true)
+            b
+        }.getOrNull()
+    }
+
+    // ---------- remembered settings ----------
+    private val prefs = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+    private fun saveSettings() = prefs.edit().putString("quality", quality.name).putString("sharpen", sharpen.name)
+        .putBoolean("color", colorBoost).putBoolean("keepOrig", keepOriginal).putFloat("musicVol", musicVol).putFloat("origVol", originalVol).apply()
+    private fun applySavedSettings() {
+        if (!prefs.contains("quality")) { presetBest(); return }
+        quality = runCatching { Quality.valueOf(prefs.getString("quality", "Q35")!!) }.getOrDefault(Quality.Q35)
+        if (quality == Quality.ORIGINAL && isOver4k) quality = Quality.Q35
+        sharpen = if (sharpenBlocked != null) Sharpen.NONE else runCatching { Sharpen.valueOf(prefs.getString("sharpen", "LIGHT")!!) }.getOrDefault(Sharpen.LIGHT)
+        colorBoost = sharpenBlocked == null && prefs.getBoolean("color", false)
+        if (quality == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false }
+        keepOriginal = prefs.getBoolean("keepOrig", false); musicVol = prefs.getFloat("musicVol", 1f); originalVol = prefs.getFloat("origVol", 0.35f)
+    }
+
+    // ---------- storage cleanup ----------
+    data class Storage(val count: Int, val bytes: Long)
+    var storage by mutableStateOf<Storage?>(null); private set
+    private fun myDownloads(): List<Pair<Uri, Long>> {
+        val out = mutableListOf<Pair<Uri, Long>>()
+        ctx.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.SIZE),
+            "${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?", arrayOf("Download/MKM Frame%", "MKM_Frame_%.mp4"), null)?.use { c ->
+            while (c.moveToNext()) out += android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0)) to c.getLong(1)
+        }
+        return out
+    }
+    fun refreshStorage() { viewModelScope.launch { storage = withContext(Dispatchers.IO) { runCatching { myDownloads().let { l -> Storage(l.size, l.sumOf { it.second }) } }.getOrNull() } } }
+    /** Deletes prepared videos saved by this app (keeps the one just prepared). */
+    fun cleanStorage() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val keep = prepared?.name
+                myDownloads().forEach { (u, _) ->
+                    val name = ctx.contentResolver.query(u, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                    if (name != keep) runCatching { ctx.contentResolver.delete(u, null, null) }
+                }
+                File(ctx.cacheDir, "encoded.mp4").delete(); File(ctx.cacheDir, "with_sound.mp4").delete(); File(ctx.cacheDir, "trimmed.mp4").delete()
+            }
+            refreshStorage()
+        }
+    }
+
     // ---------- flow state for the UI ----------
     data class StageItem(val title: String, val state: Int) // 0 waiting, 1 running, 2 done
     val stages = mutableStateListOf<StageItem>()
@@ -111,12 +177,12 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     }
     val qualityLabel get() = when {
         quality == Quality.ORIGINAL -> "الأصل بدون ضغط"
-        quality == Quality.Q35 && sharpen == Sharpen.LIGHT && !colorBoost -> "أفضل جودة"
+        quality == Quality.Q35 && sharpen == (if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE) && !colorBoost -> "أفضل جودة"
         else -> "مخصص · ${quality.mbps} Mbps"
     }
     fun presetBest() { quality = Quality.Q35; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
     fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false } }
-    fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound() }
+    fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound(); resetTrim() }
 
     private fun loadThumb(uri: Uri) {
         viewModelScope.launch {
@@ -291,7 +357,8 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 val v = report?.video
                 val over4k = v != null && maxOf(v.width, v.height) > 3840
                 durationSec = v?.durationSec ?: 0.0
-                presetBest()   // default: the best result from our tests
+                applySavedSettings()   // last used settings, or "best quality" the first time
+                resetTrim()
             }
             catch (e: Exception) { error = "تعذر تحليل الملف: ${e.message}" }
             busy = null
@@ -305,12 +372,16 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
             working = true; startedAt = System.currentTimeMillis()
             stages.clear()
             stages += StageItem("تحليل المقطع", 2)
+            if (trimmed && quality == Quality.ORIGINAL) stages += StageItem("قص المقطع", 0)
             if (quality != Quality.ORIGINAL) stages += StageItem(if (sharpen != Sharpen.NONE || colorBoost) "الضغط وتحسين الصورة" else "ضغط الفيديو بدقة 4K", 0)
             if (soundUri != null) stages += StageItem("تركيب الصوت", 0)
             stages += StageItem("تجهيز MKM 1", 0)
             stages += StageItem("الحفظ في التنزيلات", 0)
             var si = 1
             stage(si)
+            saveSettings()
+            val tStart = if (trimmed) trimStartMs * 1000 else 0L
+            val tEnd = if (trimmed && trimEndMs > 0) trimEndMs * 1000 else Long.MAX_VALUE
             FrameService.start(ctx, "جاري تجهيز ${sourceName}")
             var ok = false
             try {
@@ -320,8 +391,16 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) {
                     val opt = RemuxOptions(referenceTail = method == Method.MKM1)
                     val sound = soundUri?.let { SoundPlan(it, soundStartMs, soundEndMs, musicVol, keepOriginal, originalVol) }
-                    // 1) video: untouched or re-encoded
+                    // 1) video: untouched, cut without re-encoding, or re-encoded
                     var videoFile: File? = null
+                    if (trimmed && quality == Quality.ORIGINAL) {
+                        busy = "جاري قص المقطع (بدون إعادة ترميز)…"
+                        val tmp = File(ctx.cacheDir, "trimmed.mp4").apply { delete() }
+                        val real = TrimCopier.copy(ctx, uri, tStart, tEnd, tmp)
+                        if (tStart - real > 300_000) error = "القص بدون ضغط يبدأ من أقرب نقطة مفتاحية — بدأ قبل اختيارك بـ %.1f ث".format((tStart - real) / 1e6)
+                        videoFile = tmp
+                        si++; stage(si)
+                    }
                     if (quality != Quality.ORIGINAL) {
                         busy = "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
                         val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
@@ -329,7 +408,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
                         val tc = Transcoder(ctx)
                         val span = if (sound != null) 0.85f else 0.97f
-                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col) {
+                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col, trimStartUs = tStart, trimEndUs = tEnd) {
                             progress = it * span
                             FrameService.progress(ctx, "جاري التجهيز ${(it * span * 100).toInt()}%", (it * span * 100).toInt())
                         }
@@ -366,7 +445,8 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 preparedSettings = listOfNotNull(method.title.substringBefore(" ("), quality.title.substringBefore(" ("),
                     sharpen.takeIf { it != Sharpen.NONE && quality != Quality.ORIGINAL }?.let { "حدة ${it.title}" },
                     "ألوان محسّنة".takeIf { colorBoost && quality != Quality.ORIGINAL },
-                    soundUri?.let { "صوت: $soundName" }).joinToString(" · ")
+                    soundUri?.let { "صوت: $soundName" },
+                    "مقصوص".takeIf { trimmed }).joinToString(" · ")
                 preparedReport = withContext(Dispatchers.IO) { Analyzer.analyze(out) }
                 si++; stage(si)
                 busy = "جاري الحفظ في التنزيلات…"
