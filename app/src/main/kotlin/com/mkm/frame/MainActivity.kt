@@ -306,7 +306,32 @@ private fun ResultView(r: VerificationResult) {
     }
 }
 
-private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+/**
+ * Desktop identity that matches the real engine version. TikTok's pages check that the user
+ * agent, the client hints and navigator.platform agree; when they don't, some panels (like the
+ * sounds list) never finish loading.
+ */
+private fun chromeMajor(): String = runCatching {
+    android.webkit.WebView.getCurrentWebViewPackage()?.versionName?.substringBefore('.')
+}.getOrNull()?.takeIf { it.all(Char::isDigit) } ?: "131"
+private val DESKTOP_UA get() = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor()}.0.0.0 Safari/537.36"
+
+private fun applyDesktopIdentity(w: WebView, desktop: Boolean) {
+    w.settings.userAgentString = if (desktop) DESKTOP_UA else null
+    if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.USER_AGENT_METADATA)) {
+        val meta = if (desktop) androidx.webkit.UserAgentMetadata.Builder()
+            .setBrandVersionList(listOf(
+                androidx.webkit.UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome").setMajorVersion(chromeMajor()).setFullVersion("${chromeMajor()}.0.0.0").build(),
+                androidx.webkit.UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(chromeMajor()).setFullVersion("${chromeMajor()}.0.0.0").build(),
+                androidx.webkit.UserAgentMetadata.BrandVersion.Builder().setBrand("Not_A Brand").setMajorVersion("24").setFullVersion("24.0.0.0").build()))
+            .setFullVersion("${chromeMajor()}.0.0.0").setPlatform("Windows").setPlatformVersion("15.0.0")
+            .setArchitecture("x86").setBitness(64).setMobile(false).setModel("").build()
+        else androidx.webkit.UserAgentMetadata.Builder().build()
+        runCatching { androidx.webkit.WebSettingsCompat.setUserAgentMetadata(w.settings, meta) }
+    }
+}
+
+private const val DESKTOP_JS = "try{Object.defineProperty(Navigator.prototype,'platform',{get:function(){return 'Win32'}});}catch(e){}"
 /**
  * TikTok's desktop page declares a phone-width viewport, so the desktop layout is drawn huge.
  * This forces a real desktop-width viewport (and keeps forcing it as the single-page app
@@ -368,7 +393,7 @@ private fun StudioScreen(vm: FrameViewModel, close: () -> Unit) {
             title = { Text("TikTok Studio", fontSize = 17.sp) },
             navigationIcon = { IconButton(onClick = close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "رجوع") } },
             actions = {
-                TextButton(onClick = { desktop = !desktop; web?.settings?.userAgentString = if (desktop) DESKTOP_UA else null; web?.loadUrl(STUDIO) }) {
+                TextButton(onClick = { desktop = !desktop; web?.let { applyDesktopIdentity(it, desktop) }; web?.loadUrl(STUDIO) }) {
                     Text(if (desktop) "نسخة الجوال" else "نسخة الكمبيوتر")
                 }
                 if (desktop) {
@@ -418,7 +443,10 @@ private fun StudioScreen(vm: FrameViewModel, close: () -> Unit) {
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.displayZoomControls = false
                     settings.mediaPlaybackRequiresUserGesture = false
-                    settings.userAgentString = DESKTOP_UA
+                    settings.databaseEnabled = true
+                    applyDesktopIdentity(this, true)
+                    if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
+                        runCatching { androidx.webkit.WebViewCompat.addDocumentStartJavaScript(this, DESKTOP_JS, setOf("https://www.tiktok.com", "https://*.tiktok.com")) }
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     webViewClient = object : WebViewClient() {

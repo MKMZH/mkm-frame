@@ -10,8 +10,8 @@ android {
         applicationId = "com.mkm.frame"
         minSdk = 29
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.5.1"
+        versionCode = 14
+        versionName = "0.5.2"
     }
     // The signing key stays on the build machine only (never committed). Updates must be signed
     // with the same key, or Android refuses to install them over the existing app.
@@ -39,4 +39,5 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.webkit:webkit:1.12.1")
 }
