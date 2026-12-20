@@ -143,7 +143,7 @@ class Transcoder(private val ctx: Context) {
                     val i = decoder.dequeueInputBuffer(10_000)
                     if (i >= 0) {
                         val n = vEx.readSampleData(decoder.getInputBuffer(i)!!, 0)
-                        if (n < 0 || vEx.sampleTime > trimEndUs + 500_000) { decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
+                        if (n < 0 || (trimEndUs != Long.MAX_VALUE && vEx.sampleTime > trimEndUs + 500_000)) { decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
                         else { decoder.queueInputBuffer(i, 0, n, vEx.sampleTime, 0); vEx.advance() }
                     }
                 }
