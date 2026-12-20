@@ -41,10 +41,10 @@ class FrameService : Service() {
             val open = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             return Notification.Builder(ctx, if (ongoing) CH else "done")
-                .setSmallIcon(android.R.drawable.stat_sys_upload)
+                .setSmallIcon(R.drawable.ic_stat_frame)
                 .setContentTitle("MKM Frame").setContentText(text)
                 .setContentIntent(open).setOngoing(ongoing).setOnlyAlertOnce(true).setAutoCancel(!ongoing)
-                .apply { if (ongoing) setProgress(100, pct.coerceAtLeast(0), pct < 0) }
+                .apply { if (ongoing) setProgress(100, pct.coerceAtLeast(0), pct < 0) else setTimeoutAfter(60_000) }
                 .build()
         }
 

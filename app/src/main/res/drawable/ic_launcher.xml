@@ -1,8 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item><shape android:shape="oval"><solid android:color="#111827"/><size android:width="108dp" android:height="108dp"/></shape></item>
-    <item android:left="28dp" android:right="28dp" android:top="28dp" android:bottom="28dp">
-        <shape android:shape="rectangle"><stroke android:width="6dp" android:color="#22D3EE"/><corners android:radius="10dp"/></shape></item>
-    <item android:left="46dp" android:right="40dp" android:top="44dp" android:bottom="44dp">
-        <shape android:shape="rectangle"><solid android:color="#F43F5E"/><corners android:radius="4dp"/></shape></item>
+    <item android:drawable="@color/icon_bg"/>
+    <item android:drawable="@drawable/ic_launcher_fg"/>
 </layer-list>
