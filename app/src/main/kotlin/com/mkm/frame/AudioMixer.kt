@@ -87,6 +87,7 @@ object AudioMixer {
             var srcRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var srcCh = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var isFloat = false
+            var rs: Resampler? = null
             val info = MediaCodec.BufferInfo()
             var inDone = false
             val endUs = fromUs + lenUs
@@ -118,17 +119,59 @@ object AudioMixer {
                         if (isFloat) { l = buf.float; r = if (srcCh > 1) buf.float else l; repeat(maxOf(0, srcCh - 2)) { buf.float } }
                         else { l = buf.short / 32768f; r = if (srcCh > 1) buf.short / 32768f else l; repeat(maxOf(0, srcCh - 2)) { buf.short } }
                         if (tUs < fromUs || tUs >= endUs) continue
-                        // nearest-sample placement at 48 kHz (sample-and-hold upsampling for lower rates)
-                        val first = (((tUs - fromUs) * RATE) / 1_000_000L).toInt()
-                        val last = (((tUs - fromUs + 1_000_000L / srcRate) * RATE) / 1_000_000L).toInt().coerceAtMost(totalOut)
-                        for (k in first until maxOf(first + 1, last)) if (k in 0 until totalOut) { mix[k * 2] += l * gain; mix[k * 2 + 1] += r * gain }
+                        if (rs == null) rs = Resampler(srcRate, RATE, (((tUs - fromUs) * RATE) / 1_000_000L).toInt(), mix, gain)
+                        rs!!.push(l, r)
                     }
                     progress(((info.presentationTimeUs - fromUs).toFloat() / lenUs).coerceIn(0f, 1f))
                 }
                 dec.releaseOutputBuffer(o, false)
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
             }
+            rs?.flush()
         } finally { runCatching { dec?.stop(); dec?.release() }; ex.release() }
+    }
+
+    /**
+     * Streaming Catmull-Rom (cubic) resampler that adds its output into [mix] (interleaved stereo)
+     * starting at output frame [start]. Replaces the earlier sample-and-hold placement, which
+     * produced audible hiss when the song was 44.1 kHz.
+     */
+    private class Resampler(srcRate: Int, dstRate: Int, private var outPos: Int, private val mix: FloatArray, private val gain: Float) {
+        private val step = srcRate.toDouble() / dstRate
+        private var bl = FloatArray(8192); private var br = FloatArray(8192)
+        private var n = 0            // samples held in bl/br
+        private var t = 1.0          // read position (source samples) inside the buffer
+        private val outFrames = mix.size / 2
+
+        fun push(l: Float, r: Float) {
+            if (n == 0) { bl[0] = l; br[0] = r; n = 1 } // duplicate the first sample as history
+            if (n == bl.size) { bl = bl.copyOf(n * 2); br = br.copyOf(n * 2) }
+            bl[n] = l; br[n] = r; n++
+            drain(false)
+        }
+        fun flush() { if (n > 0) { push(bl[n - 1], br[n - 1]); push(bl[n - 1], br[n - 1]); drain(true) } }
+
+        private fun cubic(a: FloatArray, i: Int, x: Float): Float {
+            val p0 = a[i - 1]; val p1 = a[i]; val p2 = a[i + 1]; val p3 = a[i + 2]
+            return p1 + 0.5f * x * (p2 - p0 + x * (2f * p0 - 5f * p1 + 4f * p2 - p3 + x * (3f * (p1 - p2) + p3 - p0)))
+        }
+
+        private fun drain(final: Boolean) {
+            while (t.toInt() + 2 < n) {
+                val i = t.toInt(); val x = (t - i).toFloat()
+                if (outPos in 0 until outFrames) {
+                    mix[outPos * 2] += cubic(bl, i, x) * gain
+                    mix[outPos * 2 + 1] += cubic(br, i, x) * gain
+                }
+                outPos++; t += step
+            }
+            // drop consumed samples, keep one sample of history
+            val keep = t.toInt() - 1
+            if (keep > 4096 || final) if (keep > 0) {
+                System.arraycopy(bl, keep, bl, 0, n - keep); System.arraycopy(br, keep, br, 0, n - keep)
+                n -= keep; t -= keep
+            }
+        }
     }
 
     class Frame(val data: ByteArray, val ptsUs: Long, val flags: Int)
