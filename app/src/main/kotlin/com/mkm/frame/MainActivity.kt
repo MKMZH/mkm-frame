@@ -160,6 +160,7 @@ private fun HomeScreen(vm: FrameViewModel, openStudio: () -> Unit, openCompare: 
 
         if (vm.report != null) Section("التجهيز", 2) {
             if (vm.isOver4k) Text("مقطعك أكبر من 4K (8K). بيتصغّر إلى 4K، وهذا يدمج كل 4 بكسلات في بكسل واحد فيطلع 4K أحدّ وأنظف.", color = Accent, fontSize = 13.sp)
+            SoundCard(vm)
             Button(onClick = vm::bestQuality, enabled = vm.busy == null, modifier = Modifier.fillMaxWidth().height(56.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Pink)) {
                 Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text("أفضل جودة", fontWeight = FontWeight.Bold, fontSize = 17.sp)
@@ -235,6 +236,52 @@ private fun HomeScreen(vm: FrameViewModel, openStudio: () -> Unit, openCompare: 
             }, onDelete = { vm.deleteHistory(h) }) }
         }
         Text("مجاني بالكامل · بدون خوادم · بدون علامة مائية", color = Muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
+    }
+}
+
+private fun fmtTime(ms: Long) = "%d:%02d".format(ms / 60000, (ms / 1000) % 60)
+
+@Composable
+private fun SoundCard(vm: FrameViewModel) {
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(vm::pickSound) }
+    Column(Modifier.fillMaxWidth().background(Bg, RoundedCornerShape(12.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.MusicNote, null, tint = Accent); Spacer(Modifier.width(6.dp))
+            Text("الصوت", fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.weight(1f))
+            if (vm.soundUri != null) TextButton(onClick = vm::removeSound) { Text("إزالة", color = Pink) }
+        }
+        if (vm.soundUri == null) {
+            Text("ركّب أغنية أو صوت من جوالك على المقطع بدون ما تقل جودة الفيديو. تقدر تختار ملف صوت، أو مقطع فيديو وياخذ صوته.", color = Muted, fontSize = 13.sp)
+            OutlinedButton(onClick = { pick.launch(arrayOf("audio/*", "video/*")) }, enabled = vm.busy == null, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.LibraryMusic, null); Spacer(Modifier.width(8.dp)); Text("إضافة صوت")
+            }
+        } else {
+            Text(vm.soundName, color = Color.White, fontSize = 13.sp, maxLines = 1)
+            Text("الطول ${fmtTime(vm.soundDurMs)}", color = Muted, fontSize = 12.sp)
+            if (vm.soundFromVideo) Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = vm.trimOutro, onCheckedChange = { vm.trimOutro = it })
+                Text("قص خاتمة TikTok (آخر 4 ثواني)", color = Color.White, fontSize = 13.sp)
+            }
+            val maxStart = (vm.soundEndMs - 1000).coerceAtLeast(0)
+            Text("يبدأ الصوت من: ${fmtTime(vm.soundStartMs)}", color = Color.White, fontSize = 13.sp)
+            Slider(value = vm.soundStartMs.toFloat().coerceAtMost(maxStart.toFloat()), onValueChange = { vm.soundStartMs = it.toLong() },
+                valueRange = 0f..maxOf(1f, maxStart.toFloat()))
+            OutlinedButton(onClick = vm::togglePreview) {
+                Icon(if (vm.previewing) Icons.Default.Stop else Icons.Default.PlayArrow, null); Spacer(Modifier.width(6.dp))
+                Text(if (vm.previewing) "إيقاف" else "استمع 10 ثواني من هنا")
+            }
+            Text("ارتفاع الصوت الجديد: ${(vm.musicVol * 100).toInt()}%", color = Color.White, fontSize = 13.sp)
+            Slider(value = vm.musicVol, onValueChange = { vm.musicVol = it }, valueRange = 0.1f..1.5f)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = vm.keepOriginal, onCheckedChange = { vm.keepOriginal = it }); Spacer(Modifier.width(8.dp))
+                Text("خلّ صوت المقطع الأصلي معه", color = Color.White, fontSize = 13.sp)
+            }
+            if (vm.keepOriginal) {
+                Text("ارتفاع صوت المقطع: ${(vm.originalVol * 100).toInt()}%", color = Color.White, fontSize = 13.sp)
+                Slider(value = vm.originalVol, onValueChange = { vm.originalVol = it }, valueRange = 0f..1f)
+            }
+            Text("الصوت ينضبط على طول مقطعك ويختفي تدريجيًا في آخره.", color = Muted, fontSize = 12.sp)
+        }
     }
 }
 

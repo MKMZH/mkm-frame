@@ -89,6 +89,53 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
             else -> null
         }
     }
+    // ---------- added sound ----------
+    var soundUri by mutableStateOf<Uri?>(null); private set
+    var soundName by mutableStateOf(""); private set
+    var soundDurMs by mutableStateOf(0L); private set
+    var soundFromVideo by mutableStateOf(false); private set
+    var soundStartMs by mutableStateOf(0L)
+    var trimOutro by mutableStateOf(true)
+    var keepOriginal by mutableStateOf(false)
+    var musicVol by mutableStateOf(1f)
+    var originalVol by mutableStateOf(0.35f)
+    private var player: android.media.MediaPlayer? = null
+    var previewing by mutableStateOf(false); private set
+
+    fun pickSound(uri: Uri) {
+        stopPreview()
+        val mmr = android.media.MediaMetadataRetriever()
+        try {
+            mmr.setDataSource(ctx, uri)
+            soundDurMs = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            soundFromVideo = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
+            if (mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != "yes") { error = "الملف المختار ما فيه صوت"; return }
+        } catch (e: Exception) { error = "تعذر قراءة ملف الصوت"; return } finally { mmr.release() }
+        soundUri = uri; soundStartMs = 0; trimOutro = soundFromVideo
+        soundName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "صوت"
+    }
+    fun removeSound() { stopPreview(); soundUri = null }
+    /** Last usable point of the song (before the ~4 s TikTok outro of saved videos). */
+    val soundEndMs get() = if (trimOutro && soundFromVideo) (soundDurMs - 4000).coerceAtLeast(1000) else soundDurMs
+
+    fun togglePreview() {
+        if (previewing) { stopPreview(); return }
+        val u = soundUri ?: return
+        runCatching {
+            player = android.media.MediaPlayer().apply {
+                setDataSource(ctx, u); prepare(); seekTo(soundStartMs.toInt()); start()
+            }
+            previewing = true
+            viewModelScope.launch {
+                val stopAt = minOf(soundEndMs, soundStartMs + 10_000)
+                while (previewing && (player?.currentPosition ?: Int.MAX_VALUE) < stopAt) kotlinx.coroutines.delay(200)
+                stopPreview()
+            }
+        }.onFailure { error = "تعذر تشغيل الصوت" }
+    }
+    fun stopPreview() { runCatching { player?.stop(); player?.release() }; player = null; previewing = false }
+    override fun onCleared() { stopPreview(); super.onCleared() }
+
     // ---------- before / after ----------
     var compareBefore by mutableStateOf<android.graphics.Bitmap?>(null); private set
     var compareAfter by mutableStateOf<android.graphics.Bitmap?>(null); private set
@@ -212,35 +259,52 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 val out = File(dir, "MKM_Frame_$stamp.mp4")
                 withContext(Dispatchers.IO) {
                     val opt = RemuxOptions(referenceTail = method == Method.MKM1)
-                    if (quality == Quality.ORIGINAL) {
-                        openSource(uri).use { src ->
-                            Remuxer.remux(src, out, opt) { done, total -> progress = if (total > 0) done.toFloat() / total else null }
-                        }
-                    } else {
+                    val sound = soundUri?.let { SoundPlan(it, soundStartMs, soundEndMs, musicVol, keepOriginal, originalVol) }
+                    // 1) video: untouched or re-encoded
+                    var videoFile: File? = null
+                    if (quality != Quality.ORIGINAL) {
                         busy = "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
                         val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
                         val amount = if (sharpenBlocked == null) sharpen.amount else 0f
                         val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
                         val tc = Transcoder(ctx)
+                        val span = if (sound != null) 0.85f else 0.97f
                         tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col) {
-                            progress = it * 0.97f
-                            FrameService.progress(ctx, "جاري التجهيز ${(it * 97).toInt()}%", (it * 97).toInt())
+                            progress = it * span
+                            FrameService.progress(ctx, "جاري التجهيز ${(it * span * 100).toInt()}%", (it * span * 100).toInt())
                         }
                         tc.note?.let { error = it }
-                        busy = "جاري ترتيب الحاوية…"
-                        try { Remuxer.remux(tmp, out, opt) }
+                        videoFile = tmp
+                    }
+                    // 2) sound: new soundtrack, video samples copied as they are
+                    if (sound != null) {
+                        busy = "جاري تركيب الصوت (الفيديو ما ينلمس)…"
+                        val withSound = File(ctx.cacheDir, "with_sound.mp4").apply { delete() }
+                        val vs = videoFile?.let { AudioMixer.Source.OfFile(it) } ?: AudioMixer.Source.OfUri(uri)
+                        val base = progress ?: 0f
+                        AudioMixer.apply(ctx, vs, sound, withSound) { progress = base + (0.97f - base) * it }
+                        videoFile?.delete()
+                        videoFile = withSound
+                    }
+                    // 3) container (MKM 1)
+                    busy = "جاري ترتيب الحاوية…"
+                    val vf = videoFile
+                    if (vf == null) {
+                        openSource(uri).use { src -> Remuxer.remux(src, out, opt) { done, total -> progress = if (total > 0) done.toFloat() / total else null } }
+                    } else {
+                        try { Remuxer.remux(vf, out, opt) }
                         catch (e: Exception) {
-                            // The re-encoded file is already a valid MP4: keep it rather than failing.
-                            tmp.copyTo(out, overwrite = true)
-                            error = "تم الضغط لكن تعذر تطبيق MKM 1 على الناتج (${e.message}) — حُفظ الملف المضغوط كما هو"
+                            vf.copyTo(out, overwrite = true)
+                            error = "تعذر تطبيق MKM 1 على الناتج (${e.message}) — حُفظ الملف كما هو"
                         }
-                        tmp.delete()
+                        vf.delete()
                     }
                 }
                 prepared = out
                 preparedSettings = listOfNotNull(method.title.substringBefore(" ("), quality.title.substringBefore(" ("),
                     sharpen.takeIf { it != Sharpen.NONE && quality != Quality.ORIGINAL }?.let { "حدة ${it.title}" },
-                    "ألوان محسّنة".takeIf { colorBoost && quality != Quality.ORIGINAL }).joinToString(" · ")
+                    "ألوان محسّنة".takeIf { colorBoost && quality != Quality.ORIGINAL },
+                    soundUri?.let { "صوت: $soundName" }).joinToString(" · ")
                 preparedReport = withContext(Dispatchers.IO) { Analyzer.analyze(out) }
                 busy = "جاري الحفظ في التنزيلات…"
                 savedTo = withContext(Dispatchers.IO) { saveToDownloads(out) }
