@@ -89,6 +89,56 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
             else -> null
         }
     }
+    // ---------- flow state for the UI ----------
+    data class StageItem(val title: String, val state: Int) // 0 waiting, 1 running, 2 done
+    val stages = mutableStateListOf<StageItem>()
+    var working by mutableStateOf(false); private set
+    var stageText by mutableStateOf(""); private set
+    private var startedAt = 0L
+    var thumb by mutableStateOf<android.graphics.Bitmap?>(null); private set
+    var durationSec by mutableStateOf(0.0); private set
+
+    /** Seconds left, estimated from the progress so far (null while too early to tell). */
+    val etaSec: Int? get() {
+        val p = progress ?: return null
+        val el = (System.currentTimeMillis() - startedAt) / 1000.0
+        if (p < 0.05f || el < 3) return null
+        return ((el / p) * (1 - p)).toInt()
+    }
+    private fun stage(i: Int) {
+        for (k in stages.indices) stages[k] = stages[k].copy(state = when { k < i -> 2; k == i -> 1; else -> 0 })
+        stageText = stages.getOrNull(i)?.title ?: ""
+    }
+    val qualityLabel get() = when {
+        quality == Quality.ORIGINAL -> "الأصل بدون ضغط"
+        quality == Quality.Q35 && sharpen == Sharpen.LIGHT && !colorBoost -> "أفضل جودة"
+        else -> "مخصص · ${quality.mbps} Mbps"
+    }
+    fun presetBest() { quality = Quality.Q35; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
+    fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false } }
+    fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound() }
+
+    private fun loadThumb(uri: Uri) {
+        viewModelScope.launch {
+            thumb = withContext(Dispatchers.IO) {
+                runCatching {
+                    val m = android.media.MediaMetadataRetriever().apply { setDataSource(ctx, uri) }
+                    val dur = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
+                    val rot = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    val vw = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    val vh = m.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    var b = m.getScaledFrameAtTime(minOf(1_000_000L, dur * 500), android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720)
+                    m.release()
+                    // Show it the way it plays: portrait videos upright.
+                    val displayPortrait = if (rot % 180 != 0) vw > vh else vh > vw
+                    if (b != null && (b.height > b.width) != displayPortrait && rot != 0)
+                        b = android.graphics.Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(rot.toFloat()) }, true)
+                    b
+                }.getOrNull()
+            }
+        }
+    }
+
     // ---------- added sound ----------
     var soundUri by mutableStateOf<Uri?>(null); private set
     var soundName by mutableStateOf(""); private set
@@ -229,7 +279,8 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pick(uri: Uri) {
-        sourceUri = uri; report = null; prepared = null; preparedReport = null; savedTo = null; error = null
+        sourceUri = uri; report = null; prepared = null; preparedReport = null; savedTo = null; error = null; thumb = null
+        loadThumb(uri)
         sourceName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
         } ?: "video.mp4"
@@ -239,8 +290,8 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 report = withContext(Dispatchers.IO) { openSource(uri).use { Analyzer.analyze(it) } }
                 val v = report?.video
                 val over4k = v != null && maxOf(v.width, v.height) > 3840
-                quality = if ((v?.bitrateMbps ?: 0.0) > 40 || over4k) Quality.Q35 else Quality.ORIGINAL
-                sharpen = Sharpen.NONE; colorBoost = false
+                durationSec = v?.durationSec ?: 0.0
+                presetBest()   // default: the best result from our tests
             }
             catch (e: Exception) { error = "تعذر تحليل الملف: ${e.message}" }
             busy = null
@@ -251,6 +302,15 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         val uri = sourceUri ?: return
         viewModelScope.launch {
             error = null; savedTo = null; progress = 0f; busy = "جاري التجهيز…"
+            working = true; startedAt = System.currentTimeMillis()
+            stages.clear()
+            stages += StageItem("تحليل المقطع", 2)
+            if (quality != Quality.ORIGINAL) stages += StageItem(if (sharpen != Sharpen.NONE || colorBoost) "الضغط وتحسين الصورة" else "ضغط الفيديو بدقة 4K", 0)
+            if (soundUri != null) stages += StageItem("تركيب الصوت", 0)
+            stages += StageItem("تجهيز MKM 1", 0)
+            stages += StageItem("الحفظ في التنزيلات", 0)
+            var si = 1
+            stage(si)
             FrameService.start(ctx, "جاري تجهيز ${sourceName}")
             var ok = false
             try {
@@ -275,6 +335,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         tc.note?.let { error = it }
                         videoFile = tmp
+                        si++; stage(si)
                     }
                     // 2) sound: new soundtrack, video samples copied as they are
                     if (sound != null) {
@@ -285,6 +346,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         AudioMixer.apply(ctx, vs, sound, withSound) { progress = base + (0.97f - base) * it }
                         videoFile?.delete()
                         videoFile = withSound
+                        si++; stage(si)
                     }
                     // 3) container (MKM 1)
                     busy = "جاري ترتيب الحاوية…"
@@ -306,15 +368,17 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                     "ألوان محسّنة".takeIf { colorBoost && quality != Quality.ORIGINAL },
                     soundUri?.let { "صوت: $soundName" }).joinToString(" · ")
                 preparedReport = withContext(Dispatchers.IO) { Analyzer.analyze(out) }
+                si++; stage(si)
                 busy = "جاري الحفظ في التنزيلات…"
                 savedTo = withContext(Dispatchers.IO) { saveToDownloads(out) }
                 ok = true
+                stage(stages.size)
             } catch (e: Throwable) {
                 val extra = (e as? android.media.MediaCodec.CodecException)?.diagnosticInfo ?: ""
                 val where = e.stackTrace.firstOrNull { it.className.startsWith("com.mkm") }?.let { " @${it.fileName}:${it.lineNumber}" } ?: ""
                 error = "فشل التجهيز: ${e.javaClass.simpleName}${e.message?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""} $extra$where"
             }
-            progress = null; busy = null
+            progress = null; busy = null; working = false
             FrameService.finish(ctx, if (ok) "✅ الفيديو جاهز للنشر" else "❌ فشل التجهيز — افتح التطبيق للتفاصيل")
         }
     }

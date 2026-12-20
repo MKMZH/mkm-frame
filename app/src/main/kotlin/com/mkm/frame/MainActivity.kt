@@ -64,23 +64,26 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Accent, secondary = Pink, background = Bg, surface = CardBg)) {
+            MaterialTheme(colorScheme = darkColorScheme(primary = UiAccent, secondary = UiAccent, background = UiBg, surface = UiCard, surfaceContainerLow = UiCard, onSurface = UiText, onSurfaceVariant = UiMuted, outline = UiLine)) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     var screen by rememberSaveable { mutableStateOf("home") }
                     val showWeb = screen == "studio"
                     val keepOn = vm.busy != null || showWeb
                     LaunchedEffect(Unit) { vm.checkUpdate(BuildConfig.VERSION_NAME) }
                     // While preparing, "back" sends the app to the background instead of closing it.
-                    BackHandler(enabled = screen == "home" && vm.busy != null) { moveTaskToBack(true) }
+                    BackHandler(enabled = screen == "home" && vm.working) { moveTaskToBack(true) }
                     LaunchedEffect(keepOn) {
                         if (keepOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
-                    Surface(Modifier.fillMaxSize(), color = Bg) {
-                        when (screen) {
-                            "studio" -> StudioScreen(vm) { screen = "home" }
-                            "compare" -> CompareScreen(vm) { screen = "home" }
-                            else -> HomeScreen(vm, openStudio = { screen = "studio" }, openCompare = { screen = "compare"; vm.loadCompare() })
+                    Surface(Modifier.fillMaxSize(), color = UiBg) {
+                        when {
+                            screen == "studio" -> StudioScreen(vm) { screen = "home" }
+                            screen == "compare" -> CompareScreen(vm) { screen = "home" }
+                            screen == "history" -> HistoryV2(vm) { screen = "home" }
+                            vm.working -> WorkingV2(vm)
+                            vm.prepared != null -> DoneV2(vm, openCompare = { screen = "compare"; vm.loadCompare() }, openInApp = { screen = "studio" })
+                            else -> HomeV2(vm, openHistory = { screen = "history" })
                         }
                     }
                 }
