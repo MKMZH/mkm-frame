@@ -186,13 +186,14 @@ private fun QualitySheet(vm: FrameViewModel) {
     Text("الجودة", color = UiText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
     val best = vm.qualityLabel == "أفضل جودة"
     Choice("أفضل جودة (موصى به)", "40 Mbps + حدة خفيفة — أفضل نتيجة في اختباراتنا، بدون تقطيع", best) { vm.presetBest() }
+    Choice("1080p فائق الحدة", "يصغّر 4K إلى 1080p أحدّ وأنظف · 25 Mbps — أخف على النت، وكل الإطارات", vm.quality == Quality.HD1080) { vm.preset1080() }
     Choice("الأصل بدون ضغط", if (vm.isOver4k) "غير متاح لمقاطع 8K" else "بدون أي تعديل — قد يقطّع إذا كان معدل البت عالي", vm.quality == Quality.ORIGINAL, enabled = !vm.isOver4k) { vm.presetOriginal() }
-    var adv by remember { mutableStateOf(!best && vm.quality != Quality.ORIGINAL) }
+    var adv by remember { mutableStateOf(!best && vm.quality != Quality.ORIGINAL && vm.quality != Quality.HD1080) }
     TextButton(onClick = { adv = !adv }) { Icon(if (adv) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = UiMuted); Text(" مخصص", color = UiMuted) }
     if (adv) {
         Text("معدل البت", color = UiText, fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Quality.entries.filter { it != Quality.ORIGINAL }.forEach { q ->
+            Quality.entries.filter { it != Quality.ORIGINAL && it != Quality.HD1080 }.forEach { q ->
                 FilterChip(selected = vm.quality == q, onClick = { vm.pickQuality(q) }, label = { Text("${q.mbps}") })
             }
         }
@@ -201,6 +202,8 @@ private fun QualitySheet(vm: FrameViewModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Sharpen.entries.forEach { sh -> FilterChip(selected = vm.sharpen == sh, onClick = { vm.pickSharpen(sh) }, label = { Text(sh.title) }, enabled = vm.sharpenBlocked == null || sh == Sharpen.NONE) }
         }
+        Text("طريقة الرفع", color = UiText, fontWeight = FontWeight.Bold)
+        listOf(Method.MKM1, Method.MKM2).forEach { m -> Choice(m.title, m.desc, vm.method == m) { vm.method = m } }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) { Text("تحسين الألوان", color = UiText, fontWeight = FontWeight.Bold); Text("للمقاطع الباهتة فقط", color = UiMuted, fontSize = 12.sp) }
             Switch(checked = vm.colorBoost, onCheckedChange = vm::toggleColor, enabled = vm.sharpenBlocked == null)

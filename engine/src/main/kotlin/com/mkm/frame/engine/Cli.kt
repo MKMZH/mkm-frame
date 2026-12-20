@@ -17,7 +17,7 @@ fun main(args: Array<String>) {
         "analyze" -> println(Analyzer.analyze(File(args[1])).toArabic())
         "prepare" -> {
             val opt = RemuxOptions(
-                faststart = "--moov-end" !in args, referenceTail = "--tail" in args,
+                faststart = "--moov-end" !in args, referenceTail = "--tail" in args, duplicateAudio = "--dup" in args,
                 encoderTag = if ("--no-tag" in args) null else RemuxOptions().encoderTag,
                 normalizeHandlers = "--keep-handlers" !in args,
             )

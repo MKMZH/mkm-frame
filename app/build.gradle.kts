@@ -10,8 +10,8 @@ android {
         applicationId = "com.mkm.frame"
         minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.8.1"
+        versionCode = 21
+        versionName = "0.9.0"
     }
     // The signing key stays on the build machine only (never committed). Updates must be signed
     // with the same key, or Android refuses to install them over the existing app.

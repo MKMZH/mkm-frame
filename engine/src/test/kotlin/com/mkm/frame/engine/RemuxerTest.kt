@@ -65,6 +65,21 @@ class RemuxerTest {
         }
     }
 
+    @Test fun mkm2DuplicateAudioProfile() {
+        val src = sources.first()
+        val dst = File(out, "mkm2.mp4")
+        Remuxer.remux(src, dst, RemuxOptions(duplicateAudio = true))
+        val (_, streams) = run("ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", dst.path)
+        assertEquals(listOf("video", "audio", "audio"), streams.lines().filter { it.isNotBlank() })
+        assertEquals(framemd5(src, "0:v:0"), framemd5(dst, "0:v:0"))
+        val n = probe(src, "a:0", "stream=nb_frames")["nb_frames"]!!.toInt()
+        assertEquals(framemd5(src, "0:a:0"), framemd5(dst, "0:a:0", n))
+        assertEquals(framemd5(dst, "0:a:0"), framemd5(dst, "0:a:1"), "both audio tracks must carry the same data")
+        val (code, err) = run("ffmpeg", "-v", "error", "-i", dst.path, "-map", "0", "-f", "null", "-")
+        assertEquals(0, code); assertTrue(err.isBlank(), "decode errors: $err")
+        println("✔ MKM 2: video + 2× audio, silent tail decodes cleanly")
+    }
+
     @Test fun tailFrameMatchesObservedBytes() {
         fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
         assertEquals("a09800400128006400000350000038", hex(Remuxer.tailFrame(3))) // 48 kHz (PureFrame posts)

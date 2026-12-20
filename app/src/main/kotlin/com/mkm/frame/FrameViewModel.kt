@@ -30,14 +30,16 @@ import java.util.Date
 import java.util.Locale
 
 enum class Method(val title: String, val desc: String) {
-    MKM1("MKM 1 (موصى به)", "نفس بنية الملفات اللي يعرضها TikTok بجودتها الأصلية: إعادة ترتيب الحاوية + 4 إطارات صوت صغيرة في النهاية. بدون إعادة ترميز."),
-    CLEAN("تجهيز نظيف", "إعادة ترتيب الحاوية فقط بدون الإطارات الإضافية. مفيد للمقارنة في الاختبار."),
+    MKM1("MKM 1 (موصى به)", "الطريقة اللي جربناها ونجحت: 4 إطارات صوت صغيرة في نهاية المقطع."),
+    MKM2("MKM 2 (احتياطي)", "طريقة ثانية شفناها شغالة عند غيرنا: مسار الصوت مكرر مرتين. جرّبها لو توقفت MKM 1."),
+    CLEAN("تجهيز نظيف", "بدون أي إضافة — للمقارنة فقط."),
 }
 
-enum class Quality(val title: String, val mbps: Int) {
+enum class Quality(val title: String, val mbps: Int, val maxLong: Int = 3840) {
     ORIGINAL("الأصل بدون ضغط", 0),
     Q50("50 Mbps (يقطّع عند أغلب المشاهدين)", 50),
     Q40("40 Mbps (موصى به)", 40),
+    HD1080("1080p فائق الحدة · 25 Mbps", 25, 1920),
     Q35("35 Mbps", 35),
     Q25("25 Mbps", 25),
     Q15("15 Mbps (أخف)", 15),
@@ -117,7 +119,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- remembered settings ----------
     private val prefs = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
-    private fun saveSettings() = prefs.edit().putString("quality", quality.name).putString("sharpen", sharpen.name)
+    private fun saveSettings() = prefs.edit().putString("method", method.name).putString("quality", quality.name).putString("sharpen", sharpen.name)
         .putBoolean("color", colorBoost).putBoolean("keepOrig", keepOriginal).putFloat("musicVol", musicVol).putFloat("origVol", originalVol).apply()
     private fun applySavedSettings() {
         if (!prefs.contains("quality")) { presetBest(); return }
@@ -127,6 +129,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         sharpen = if (sharpenBlocked != null) Sharpen.NONE else runCatching { Sharpen.valueOf(prefs.getString("sharpen", "LIGHT")!!) }.getOrDefault(Sharpen.LIGHT)
         colorBoost = sharpenBlocked == null && prefs.getBoolean("color", false)
         if (quality == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false }
+        method = runCatching { Method.valueOf(prefs.getString("method", "MKM1")!!) }.getOrDefault(Method.MKM1)
         keepOriginal = prefs.getBoolean("keepOrig", false); musicVol = prefs.getFloat("musicVol", 1f); originalVol = prefs.getFloat("origVol", 0.35f)
     }
 
@@ -179,10 +182,12 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     }
     val qualityLabel get() = when {
         quality == Quality.ORIGINAL -> "الأصل بدون ضغط"
+        quality == Quality.HD1080 -> "1080p فائق الحدة"
         quality == Quality.Q40 && sharpen == (if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE) && !colorBoost -> "أفضل جودة"
         else -> "مخصص · ${quality.mbps} Mbps"
     }
     fun presetBest() { quality = Quality.Q40; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
+    fun preset1080() { quality = Quality.HD1080; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
     fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false } }
     fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound(); resetTrim() }
 
@@ -391,7 +396,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 val out = File(dir, "MKM_Frame_$stamp.mp4")
                 withContext(Dispatchers.IO) {
-                    val opt = RemuxOptions(referenceTail = method == Method.MKM1)
+                    val opt = RemuxOptions(referenceTail = method == Method.MKM1, duplicateAudio = method == Method.MKM2)
                     val sound = soundUri?.let { SoundPlan(it, soundStartMs, soundEndMs, musicVol, keepOriginal, originalVol) }
                     // 1) video: untouched, cut without re-encoding, or re-encoded
                     var videoFile: File? = null
@@ -410,7 +415,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
                         val tc = Transcoder(ctx)
                         val span = if (sound != null) 0.85f else 0.97f
-                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col, trimStartUs = tStart, trimEndUs = tEnd) {
+                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col, maxLongSide = quality.maxLong, trimStartUs = tStart, trimEndUs = tEnd) {
                             progress = it * span
                             FrameService.progress(ctx, "جاري التجهيز ${(it * span * 100).toInt()}%", (it * span * 100).toInt())
                         }

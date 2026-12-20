@@ -24,6 +24,12 @@ data class RemuxOptions(
      * Those frames carry an AAC program-config element (decoders report "LFE+LFE2").
      */
     val referenceTail: Boolean = false,
+    /**
+     * EXPERIMENTAL "MKM 2" – the other layout seen on posts TikTok served untouched (Haze method,
+     * dickynews): the audio track is listed twice (both point at the same audio data, same
+     * alternate group so players use one), and 4 standard silent stereo AAC frames close the audio.
+     */
+    val duplicateAudio: Boolean = false,
 )
 
 data class RemuxResult(
@@ -46,6 +52,9 @@ object Remuxer {
     )
     const val TAIL_FRAMES = 4
     const val TAIL_FRAME_SIZE = 15
+    /** The classic silent AAC-LC stereo frame (seen 17× at the end of a Haze-method post). */
+    val SILENT_STEREO: ByteArray = byteArrayOf(0x21, 0x10, 0x04, 0x60, 0x8c.toByte(), 0x1c)
+    private var tailSize = TAIL_FRAME_SIZE
     fun tailFrame(sampleRateIndex: Int): ByteArray = TAIL_TEMPLATE.copyOf().also {
         it[1] = ((it[1].toInt() and 0x87) or (sampleRateIndex shl 3)).toByte()
     }
@@ -68,7 +77,14 @@ object Remuxer {
             val dropped = mp4.tracks.filter { it !in selected }.map { "${it.handler}/${it.codec}" }
             val notes = mutableListOf<String>()
             val sri = audio?.aacSampleRateIndex
-            val tail = opt.referenceTail && audio != null && audio.codec == "mp4a" && sri != null
+            val tailFrameBytes: ByteArray? = when {
+                audio == null || audio.codec != "mp4a" -> null
+                opt.referenceTail && sri != null -> tailFrame(sri)
+                opt.duplicateAudio && audio.channels == 2 -> SILENT_STEREO
+                else -> null
+            }
+            val tail = tailFrameBytes != null
+            tailSize = tailFrameBytes?.size ?: TAIL_FRAME_SIZE
             if (opt.referenceTail && !tail) notes += "الذيل المرجعي يحتاج صوت AAC — لم يُضف"
 
             // ---- chunk plan (keeps the original interleaving order) ----
@@ -82,7 +98,7 @@ object Remuxer {
             }
             chunks.sortWith(compareBy<Chunk> { it.srcOffset }.thenBy { it.track })
             val mainData = chunks.sumOf { it.size }
-            val tailData = if (tail) (TAIL_FRAME_SIZE * TAIL_FRAMES).toLong() else 0L
+            val tailData = if (tail) (tailSize * TAIL_FRAMES).toLong() else 0L
 
             // ---- iterate: build moov, place data, rebuild until offsets are stable ----
             var useCo64 = false
@@ -130,7 +146,7 @@ object Remuxer {
                 if (tail) {
                     put(mdatHeader(tailData, 8))
                     check(ch.position() == layout.tailDataStart)
-                    val frame = tailFrame(sri!!); repeat(TAIL_FRAMES) { put(frame) }
+                    repeat(TAIL_FRAMES) { put(tailFrameBytes!!) }
                 }
                 if (!opt.faststart) put(moovBytes)
                 ch.force(false)
@@ -183,6 +199,7 @@ object Remuxer {
         val newTs = opt.movieTimescale
         val oldTs = mp4.movieTimescale
         val trackDurations = tracks.mapIndexed { i, t -> trackDuration(t, oldTs, newTs, tail && i == 1) }
+        val dup = opt.duplicateAudio && tracks.size == 2 && tracks[1].handler == "soun"
         val w = ByteWriter(64 * 1024)
         w.box("moov") {
             // mvhd: rewrite as version 0/1 depending on size, keep rate/volume/matrix from source.
@@ -194,12 +211,14 @@ object Remuxer {
             fullBox("mvhd", if (v1) 1 else 0, 0) {
                 if (v1) { u64(0); u64(0); u32(newTs); u64(movieDur) } else { u32(0); u32(0); u32(newTs); u32(movieDur) }
                 bytes(d, tail0, 76) // rate(4) volume(2) reserved(10) matrix(36) pre_defined(24)
-                u32((tracks.size + 1).toLong())
+                u32((tracks.size + 1 + (if (dup) 1 else 0)).toLong())
             }
             tracks.forEachIndexed { i, t ->
                 trak(this, t, i + 1, chunks.filter { it.track == i }.sortedBy { it.index }.map { it.dst },
-                    trackDurations[i], oldTs, newTs, tail && i == 1, co64, opt, tailOffset)
+                    trackDurations[i], oldTs, newTs, tail && i == 1, co64, opt, tailOffset, altGroup = if (dup && i == 1) 1 else null)
             }
+            if (dup) trak(this, tracks[1], tracks.size + 1, chunks.filter { it.track == 1 }.sortedBy { it.index }.map { it.dst },
+                trackDurations[1], oldTs, newTs, tail, co64, opt, tailOffset, altGroup = 1)
             opt.encoderTag?.let { tag -> udta(this, tag) }
         }
         return w.toByteArray()
@@ -225,7 +244,7 @@ object Remuxer {
     }
 
     private fun trak(w: ByteWriter, t: Track, newId: Int, offsets: List<Long>, duration: Long, oldTs: Long, newTs: Long,
-                     tail: Boolean, co64: Boolean, opt: RemuxOptions, tailOffset: Long) = w.box("trak") {
+                     tail: Boolean, co64: Boolean, opt: RemuxOptions, tailOffset: Long, altGroup: Int? = null) = w.box("trak") {
         // tkhd: keep flags/matrix/size, patch id and duration.
         run {
             val d = t.tkhd.data!!; val b = t.tkhd.bodyPos; val v = d.u8(b)
@@ -233,7 +252,8 @@ object Remuxer {
             val rest = b + (if (v == 1) 36 else 24) // reserved(8) layer volume ... after duration
             fullBox("tkhd", if (v1) 1 else 0, 3) {
                 if (v1) { u64(0); u64(0); u32(newId); u32(0); u64(duration) } else { u32(0); u32(0); u32(newId); u32(0); u32(duration) }
-                bytes(d, rest, 60) // reserved(8) layer(2) alt(2) volume(2) reserved(2) matrix(36) width(4) height(4)
+                // reserved(8) layer(2) alt(2) volume(2) reserved(2) matrix(36) width(4) height(4)
+                if (altGroup == null) bytes(d, rest, 60) else { bytes(d, rest, 10); u16(altGroup); bytes(d, rest + 12, 48) }
             }
         }
         // edts: rescale segment durations to the new movie timescale; extend last segment for the tail.
@@ -295,7 +315,7 @@ object Remuxer {
                 } else w.bytes(b.raw())
                 "stsz", "stz2" -> if (tail) w.fullBox("stsz", 0, 0) {
                     val s = t.sampleSizes
-                    u32(0); u32(s.size + TAIL_FRAMES); s.forEach { u32(it) }; repeat(TAIL_FRAMES) { u32(TAIL_FRAME_SIZE) }
+                    u32(0); u32(s.size + TAIL_FRAMES); s.forEach { u32(it) }; repeat(TAIL_FRAMES) { u32(tailSize) }
                 } else w.bytes(b.raw())
                 in keep -> w.bytes(b.raw())
                 else -> {} // drop unknown/vendor boxes inside stbl
