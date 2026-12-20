@@ -1,0 +1,148 @@
+package com.mkm.frame
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.net.Uri
+import java.io.File
+import java.nio.ByteBuffer
+
+/**
+ * Re-encodes ONLY the video to HEVC at a target bitrate, keeping the resolution, every frame and
+ * its original timestamp (so 120 fps stays 120 fps). Audio is copied untouched.
+ * Used only when the source bitrate is far too high for viewers to stream (e.g. 144 Mbps camera files).
+ */
+class Transcoder(private val ctx: Context) {
+
+    fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, progress: (Float) -> Unit) {
+        val vEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
+        val aEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var sharp: GlSharpener? = null
+        try {
+            val vIdx = (0 until vEx.trackCount).first { vEx.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("video/") }
+            val aIdx = (0 until aEx.trackCount).firstOrNull { aEx.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("audio/") }
+            vEx.selectTrack(vIdx); aIdx?.let { aEx.selectTrack(it) }
+            val inFmt = vEx.getTrackFormat(vIdx)
+            val w = inFmt.getInteger(MediaFormat.KEY_WIDTH)
+            val h = inFmt.getInteger(MediaFormat.KEY_HEIGHT)
+            val durUs = if (inFmt.containsKey(MediaFormat.KEY_DURATION)) inFmt.getLong(MediaFormat.KEY_DURATION) else 0L
+            val rotation = if (inFmt.containsKey(MediaFormat.KEY_ROTATION)) inFmt.getInteger(MediaFormat.KEY_ROTATION) else 0
+            val fps = if (inFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) runCatching { inFmt.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrElse { inFmt.getFloat(MediaFormat.KEY_FRAME_RATE).toInt() } else 120
+
+            // Output size: keep the source unless it is bigger than 4K (e.g. 8K), then scale down to fit.
+            // The decoder applies the rotation tag when it renders to a surface, so frames arrive
+            // upright: encode them at the upright (display) size and write no rotation tag.
+            val (dw, dh) = if (rotation % 180 != 0) h to w else w to h
+            val scale = minOf(1.0, maxLongSide.toDouble() / maxOf(dw, dh))
+            val ow = ((dw * scale).toInt() / 2) * 2
+            val oh = ((dh * scale).toInt() / 2) * 2
+            val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
+            val encName = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { ci ->
+                ci.isEncoder && ci.supportedTypes.any { it.equals(mime, true) } &&
+                    runCatching { ci.getCapabilitiesForType(mime).videoCapabilities.areSizeAndRateSupported(ow, oh, fps.toDouble()) }.getOrDefault(false)
+            }?.name ?: throw IllegalStateException("مشفّر الجوال لا يدعم HEVC بدقة ${ow}×$oh و$fps إطار")
+
+            val encFmt = MediaFormat.createVideoFormat(mime, ow, oh).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2) // fewer key frames → more bits left for detail
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                setInteger(MediaFormat.KEY_PRIORITY, 1)          // not real-time: may run as fast as possible
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, if (inFmt.containsKey(MediaFormat.KEY_COLOR_STANDARD)) inFmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) else MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, if (inFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) inFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, if (inFmt.containsKey(MediaFormat.KEY_COLOR_RANGE)) inFmt.getInteger(MediaFormat.KEY_COLOR_RANGE) else MediaFormat.COLOR_RANGE_LIMITED)
+            }
+            // B-frames store only what changes between frames → better detail at the same bitrate.
+            // Not every encoder accepts them: fall back to the plain setup if configure fails.
+            encoder = try {
+                MediaCodec.createByCodecName(encName).apply {
+                    configure(MediaFormat(encFmt).apply { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 2) }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+            } catch (e: Exception) {
+                MediaCodec.createByCodecName(encName).apply { configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }
+            }
+            val surface = encoder.createInputSurface()
+            encoder.start()
+            if (sharpen > 0f || color > 0f || ow != dw || oh != dh) sharp = GlSharpener(surface, dw, dh, ow, oh, sharpen, color)
+            val decoderOut = sharp?.decoderSurface ?: surface
+            decoder = MediaCodec.createDecoderByType(inFmt.getString(MediaFormat.KEY_MIME)!!).apply { configure(inFmt, decoderOut, null, 0); start() }
+
+            muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxV = -1; var muxA = -1; var started = false; var frames = 0
+            val aBuf = ByteBuffer.allocate(1 shl 20); val aInfo = MediaCodec.BufferInfo()
+            var audioDone = aIdx == null
+
+            fun writeAudioUntil(ptsUs: Long) {
+                while (!audioDone && aEx.sampleTime in 0..ptsUs) {
+                    aInfo.size = aEx.readSampleData(aBuf, 0); if (aInfo.size < 0) { audioDone = true; break }
+                    aInfo.offset = 0; aInfo.presentationTimeUs = aEx.sampleTime
+                    aInfo.flags = if (aEx.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    muxer.writeSampleData(muxA, aBuf, aInfo)
+                    if (!aEx.advance()) audioDone = true
+                }
+            }
+
+            val info = MediaCodec.BufferInfo()
+            var inDone = false; var decDone = false; var encDone = false
+            while (!encDone) {
+                if (!inDone) {
+                    val i = decoder.dequeueInputBuffer(10_000)
+                    if (i >= 0) {
+                        val n = vEx.readSampleData(decoder.getInputBuffer(i)!!, 0)
+                        if (n < 0) { decoder.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inDone = true }
+                        else { decoder.queueInputBuffer(i, 0, n, vEx.sampleTime, 0); vEx.advance() }
+                    }
+                }
+                if (!decDone) {
+                    val o = decoder.dequeueOutputBuffer(info, 10_000)
+                    if (o >= 0) {
+                        val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        // Rendering to the encoder surface keeps this frame's original timestamp.
+                        val render = info.size > 0
+                        decoder.releaseOutputBuffer(o, render)
+                        if (render) sharp?.drawFrame(info.presentationTimeUs)
+                        if (eos) { encoder.signalEndOfInputStream(); decDone = true }
+                    }
+                }
+                while (true) {
+                    val e = encoder.dequeueOutputBuffer(info, if (decDone) 10_000 else 0)
+                    if (e == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                    if (e == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        muxV = muxer.addTrack(encoder.outputFormat)
+                        if (aIdx != null) muxA = muxer.addTrack(aEx.getTrackFormat(aIdx))
+                        muxer.start(); started = true
+                        continue
+                    }
+                    if (e < 0) continue
+                    val buf = encoder.getOutputBuffer(e)!!
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                    if (info.size > 0 && started) {
+                        muxer.writeSampleData(muxV, buf, info); frames++
+                        writeAudioUntil(info.presentationTimeUs)
+                        if (durUs > 0) progress((info.presentationTimeUs.toFloat() / durUs).coerceIn(0f, 1f))
+                    }
+                    encoder.releaseOutputBuffer(e, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { encDone = true; break }
+                }
+            }
+            if (muxA >= 0) writeAudioUntil(Long.MAX_VALUE)
+            if (frames == 0) throw IllegalStateException("مشفّر الجوال لم يُخرج أي إطار")
+            muxer.stop()
+        } finally {
+            runCatching { decoder?.stop() }; runCatching { decoder?.release() }
+            runCatching { sharp?.release() }
+            runCatching { encoder?.stop() }; runCatching { encoder?.release() }
+            runCatching { muxer?.release() }
+            vEx.release(); aEx.release()
+        }
+    }
+}

@@ -1,0 +1,287 @@
+package com.mkm.frame
+
+import android.app.Application
+import android.content.ContentValues
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.webkit.CookieManager
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.mkm.frame.engine.Analyzer
+import com.mkm.frame.engine.ByteSource
+import com.mkm.frame.engine.FileReport
+import com.mkm.frame.engine.RemuxOptions
+import com.mkm.frame.engine.Remuxer
+import com.mkm.frame.engine.TikTokVerifier
+import com.mkm.frame.engine.VerificationResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class Method(val title: String, val desc: String) {
+    MKM1("MKM 1 (موصى به)", "نفس بنية الملفات اللي يعرضها TikTok بجودتها الأصلية: إعادة ترتيب الحاوية + 4 إطارات صوت صغيرة في النهاية. بدون إعادة ترميز."),
+    CLEAN("تجهيز نظيف", "إعادة ترتيب الحاوية فقط بدون الإطارات الإضافية. مفيد للمقارنة في الاختبار."),
+}
+
+enum class Quality(val title: String, val mbps: Int) {
+    ORIGINAL("الأصل بدون ضغط", 0),
+    Q50("50 Mbps (تجريبي — قد يقطّع)", 50),
+    Q35("35 Mbps (موصى به)", 35),
+    Q25("25 Mbps", 25),
+    Q15("15 Mbps (أخف)", 15),
+}
+
+enum class Sharpen(val title: String, val amount: Float) {
+    NONE("بدون", 0f), LIGHT("خفيف", 0.6f), MEDIUM("متوسط", 1.1f), STRONG("قوي", 1.25f),
+}
+
+class FrameViewModel(app: Application) : AndroidViewModel(app) {
+    var sourceUri by mutableStateOf<Uri?>(null); private set
+    var sourceName by mutableStateOf(""); private set
+    var report by mutableStateOf<FileReport?>(null); private set
+    var method by mutableStateOf(Method.MKM1)
+    var quality by mutableStateOf(Quality.ORIGINAL)
+    var sharpen by mutableStateOf(Sharpen.NONE)
+    var colorBoost by mutableStateOf(false)
+
+    /** One tap: the settings that worked best in our tests, then prepare. */
+    fun bestQuality() {
+        method = Method.MKM1
+        quality = Quality.Q35
+        sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE
+        prepare()
+    }
+    fun toggleColor(on: Boolean) {
+        colorBoost = on
+        if (on && quality == Quality.ORIGINAL) quality = Quality.Q35
+    }
+    private val historyStore = History(app)
+    val history = mutableStateListOf<HistoryItem>().apply { addAll(historyStore.load()) }
+    private var preparedSettings = ""
+
+    /** Sharpening needs a re-encode; with "original" chosen, switch to the best bitrate. */
+    fun pickSharpen(s: Sharpen) {
+        sharpen = s
+        if (s != Sharpen.NONE && quality == Quality.ORIGINAL) quality = Quality.Q35
+    }
+    val isOver4k get() = report?.video?.let { maxOf(it.width, it.height) > 3840 } == true
+    fun pickQuality(q: Quality) {
+        if (q == Quality.ORIGINAL && isOver4k) return
+        quality = q
+        if (q == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false }
+    }
+    val sharpenBlocked: String? get() {
+        val v = report?.video ?: return null
+        return when {
+            v.color?.isHdr == true -> "مقطعك HDR — تحسين الحدة يحوّله لألوان عادية، فهو معطّل لهذا المقطع"
+            v.profile.contains("10-bit") -> "مقطعك 10-bit — تحسين الحدة معطّل لهذا المقطع"
+            else -> null
+        }
+    }
+    // ---------- before / after ----------
+    var compareBefore by mutableStateOf<android.graphics.Bitmap?>(null); private set
+    var compareAfter by mutableStateOf<android.graphics.Bitmap?>(null); private set
+    var compareError by mutableStateOf<String?>(null); private set
+    var compareInfo by mutableStateOf(""); private set
+
+    fun loadCompare() {
+        val uri = sourceUri ?: return; val out = prepared ?: return
+        compareBefore = null; compareAfter = null; compareError = null
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val mb = android.media.MediaMetadataRetriever().apply { setDataSource(out.path) }
+                    val durUs = (mb.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 2000L) * 1000
+                    val t = durUs / 2
+                    val after = mb.getFrameAtTime(t, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: error("تعذر قراءة لقطة من الملف المجهّز")
+                    mb.release()
+                    val ma = android.media.MediaMetadataRetriever().apply { setDataSource(ctx, uri) }
+                    var before = ma.getScaledFrameAtTime(t, android.media.MediaMetadataRetriever.OPTION_CLOSEST, after.width.coerceAtLeast(after.height), after.width.coerceAtLeast(after.height))
+                        ?: error("تعذر قراءة لقطة من الأصل")
+                    val rot = ma.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    ma.release()
+                    // Make both frames the same orientation and size.
+                    if ((before.width > before.height) != (after.width > after.height) && rot != 0) {
+                        val m = android.graphics.Matrix().apply { postRotate(rot.toFloat()) }
+                        before = android.graphics.Bitmap.createBitmap(before, 0, 0, before.width, before.height, m, true)
+                    }
+                    if (before.width != after.width || before.height != after.height)
+                        before = android.graphics.Bitmap.createScaledBitmap(before, after.width, after.height, true)
+                    compareInfo = "اللقطة عند الثانية %.1f".format(t / 1e6)
+                    compareBefore = before; compareAfter = after
+                }
+            } catch (e: Throwable) { compareError = "تعذر المقارنة: ${e.message ?: e.javaClass.simpleName}" }
+        }
+    }
+
+    // ---------- updates ----------
+    var update by mutableStateOf<UpdateInfo?>(null); private set
+    var updateDownloading by mutableStateOf(false); private set
+
+    fun checkUpdate(local: String) {
+        viewModelScope.launch {
+            val u = withContext(Dispatchers.IO) { runCatching { Updater.latest() }.getOrNull() }
+            if (u != null && Updater.newer(u.version, local)) update = u
+        }
+    }
+
+    fun downloadUpdate(activity: android.content.Context) {
+        val u = update ?: return
+        if (!activity.packageManager.canRequestPackageInstalls()) {
+            error = "اسمح لـ MKM Frame بتثبيت التحديثات، ثم ارجع واضغط «تحديث الآن» مرة ثانية"
+            activity.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:${activity.packageName}")))
+            return
+        }
+        val dm = activity.getSystemService(android.app.DownloadManager::class.java)
+        val req = android.app.DownloadManager.Request(android.net.Uri.parse(u.apkUrl))
+            .setTitle("MKM Frame ${u.version}").setMimeType("application/vnd.android.package-archive")
+            .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "MKM Frame/MKM_Frame_${u.version}.apk")
+        val id = dm.enqueue(req)
+        updateDownloading = true
+        val app = activity.applicationContext
+        val rx = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: android.content.Context, i: android.content.Intent) {
+                if (i.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
+                app.unregisterReceiver(this); updateDownloading = false
+                val apk = dm.getUriForDownloadedFile(id) ?: run { error = "فشل تنزيل التحديث"; return }
+                app.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(apk, "application/vnd.android.package-archive")
+                    .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+        val f = android.content.IntentFilter(android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(rx, f, android.content.Context.RECEIVER_EXPORTED) else app.registerReceiver(rx, f)
+    }
+
+    fun deleteHistory(h: HistoryItem) { history.remove(h); historyStore.save(history) }
+    var progress by mutableStateOf<Float?>(null); private set
+    var prepared by mutableStateOf<File?>(null); private set
+    var preparedReport by mutableStateOf<FileReport?>(null); private set
+    var savedTo by mutableStateOf<String?>(null); private set
+    var error by mutableStateOf<String?>(null)
+    var busy by mutableStateOf<String?>(null); private set
+    var link by mutableStateOf("")
+    val results = mutableStateListOf<VerificationResult>()
+
+    private val ctx get() = getApplication<Application>()
+
+    private fun openSource(uri: Uri): ByteSource {
+        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: error("تعذر فتح الملف")
+        return ByteSource(FileInputStream(pfd.fileDescriptor).channel, pfd)
+    }
+
+    fun pick(uri: Uri) {
+        sourceUri = uri; report = null; prepared = null; preparedReport = null; savedTo = null; error = null
+        sourceName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: "video.mp4"
+        viewModelScope.launch {
+            busy = "جاري تحليل الفيديو…"
+            try {
+                report = withContext(Dispatchers.IO) { openSource(uri).use { Analyzer.analyze(it) } }
+                val v = report?.video
+                val over4k = v != null && maxOf(v.width, v.height) > 3840
+                quality = if ((v?.bitrateMbps ?: 0.0) > 40 || over4k) Quality.Q35 else Quality.ORIGINAL
+                sharpen = Sharpen.NONE; colorBoost = false
+            }
+            catch (e: Exception) { error = "تعذر تحليل الملف: ${e.message}" }
+            busy = null
+        }
+    }
+
+    fun prepare() {
+        val uri = sourceUri ?: return
+        viewModelScope.launch {
+            error = null; savedTo = null; progress = 0f; busy = "جاري التجهيز…"
+            FrameService.start(ctx, "جاري تجهيز ${sourceName}")
+            var ok = false
+            try {
+                val dir = File(ctx.filesDir, "prepared").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val out = File(dir, "MKM_Frame_$stamp.mp4")
+                withContext(Dispatchers.IO) {
+                    val opt = RemuxOptions(referenceTail = method == Method.MKM1)
+                    if (quality == Quality.ORIGINAL) {
+                        openSource(uri).use { src ->
+                            Remuxer.remux(src, out, opt) { done, total -> progress = if (total > 0) done.toFloat() / total else null }
+                        }
+                    } else {
+                        busy = "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
+                        val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
+                        val amount = if (sharpenBlocked == null) sharpen.amount else 0f
+                        val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
+                        Transcoder(ctx).run(uri, tmp, quality.mbps * 1_000_000, amount, col) {
+                            progress = it * 0.97f
+                            FrameService.progress(ctx, "جاري التجهيز ${(it * 97).toInt()}%", (it * 97).toInt())
+                        }
+                        busy = "جاري ترتيب الحاوية…"
+                        try { Remuxer.remux(tmp, out, opt) }
+                        catch (e: Exception) {
+                            // The re-encoded file is already a valid MP4: keep it rather than failing.
+                            tmp.copyTo(out, overwrite = true)
+                            error = "تم الضغط لكن تعذر تطبيق MKM 1 على الناتج (${e.message}) — حُفظ الملف المضغوط كما هو"
+                        }
+                        tmp.delete()
+                    }
+                }
+                prepared = out
+                preparedSettings = listOfNotNull(method.title.substringBefore(" ("), quality.title.substringBefore(" ("),
+                    sharpen.takeIf { it != Sharpen.NONE && quality != Quality.ORIGINAL }?.let { "حدة ${it.title}" },
+                    "ألوان محسّنة".takeIf { colorBoost && quality != Quality.ORIGINAL }).joinToString(" · ")
+                preparedReport = withContext(Dispatchers.IO) { Analyzer.analyze(out) }
+                busy = "جاري الحفظ في التنزيلات…"
+                savedTo = withContext(Dispatchers.IO) { saveToDownloads(out) }
+                ok = true
+            } catch (e: Throwable) {
+                val extra = (e as? android.media.MediaCodec.CodecException)?.diagnosticInfo ?: ""
+                val where = e.stackTrace.firstOrNull { it.className.startsWith("com.mkm") }?.let { " @${it.fileName}:${it.lineNumber}" } ?: ""
+                error = "فشل التجهيز: ${e.javaClass.simpleName}${e.message?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""} $extra$where"
+            }
+            progress = null; busy = null
+            FrameService.finish(ctx, if (ok) "✅ الفيديو جاهز للنشر" else "❌ فشل التجهيز — افتح التطبيق للتفاصيل")
+        }
+    }
+
+    private fun saveToDownloads(f: File): String {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, f.name)
+            put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MKM Frame")
+        }
+        val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("تعذر الحفظ")
+        ctx.contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o, 1 shl 20) } }
+        return "Download/MKM Frame/${f.name}"
+    }
+
+    fun verify() {
+        val l = link.trim(); if (l.isEmpty()) return
+        viewModelScope.launch {
+            error = null; busy = "جاري فحص النسخة اللي يعرضها TikTok…"
+            try {
+                val cookies = CookieManager.getInstance().getCookie("https://www.tiktok.com")
+                val want = (preparedReport ?: report)?.video?.fps?.let { Math.round(it).toDouble() } ?: 120.0
+                val r = withContext(Dispatchers.IO) { TikTokVerifier(cookies).verify(l, prepared, ctx.cacheDir, want) }
+                results.add(0, r)
+                val v = r.served?.video
+                val item = HistoryItem(System.currentTimeMillis(), l, r.post.id, r.verdict.name, r.post.encodedType ?: "",
+                    v?.width ?: 0, v?.height ?: 0, v?.fps ?: 0.0, v?.bitrateMbps ?: 0.0,
+                    if (prepared != null) preparedSettings else "", if (prepared != null) sourceName else "", r.toArabic())
+                history.removeAll { it.postId == item.postId && item.postId.isNotEmpty() }
+                history.add(0, item); historyStore.save(history)
+                File(ctx.cacheDir, "served_${r.post.id}.mp4").delete()
+            } catch (e: Exception) { error = "تعذر الفحص: ${e.message}" }
+            busy = null
+        }
+    }
+}
