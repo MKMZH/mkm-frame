@@ -185,7 +185,7 @@ private fun Choice(title: String, desc: String, selected: Boolean, enabled: Bool
 private fun QualitySheet(vm: FrameViewModel) {
     Text("الجودة", color = UiText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
     val best = vm.qualityLabel == "أفضل جودة"
-    Choice("أفضل جودة (موصى به)", "35 Mbps + حدة خفيفة — أفضل نتيجة في اختباراتنا، بدون تقطيع", best) { vm.presetBest() }
+    Choice("أفضل جودة (موصى به)", "40 Mbps + حدة خفيفة — أفضل نتيجة في اختباراتنا، بدون تقطيع", best) { vm.presetBest() }
     Choice("الأصل بدون ضغط", if (vm.isOver4k) "غير متاح لمقاطع 8K" else "بدون أي تعديل — قد يقطّع إذا كان معدل البت عالي", vm.quality == Quality.ORIGINAL, enabled = !vm.isOver4k) { vm.presetOriginal() }
     var adv by remember { mutableStateOf(!best && vm.quality != Quality.ORIGINAL) }
     TextButton(onClick = { adv = !adv }) { Icon(if (adv) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = UiMuted); Text(" مخصص", color = UiMuted) }

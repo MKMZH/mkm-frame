@@ -36,8 +36,9 @@ enum class Method(val title: String, val desc: String) {
 
 enum class Quality(val title: String, val mbps: Int) {
     ORIGINAL("الأصل بدون ضغط", 0),
-    Q50("50 Mbps (تجريبي — قد يقطّع)", 50),
-    Q35("35 Mbps (موصى به)", 35),
+    Q50("50 Mbps (يقطّع عند أغلب المشاهدين)", 50),
+    Q40("40 Mbps (موصى به)", 40),
+    Q35("35 Mbps", 35),
     Q25("25 Mbps", 25),
     Q15("15 Mbps (أخف)", 15),
 }
@@ -58,13 +59,13 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     /** One tap: the settings that worked best in our tests, then prepare. */
     fun bestQuality() {
         method = Method.MKM1
-        quality = Quality.Q35
+        quality = Quality.Q40
         sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE
         prepare()
     }
     fun toggleColor(on: Boolean) {
         colorBoost = on
-        if (on && quality == Quality.ORIGINAL) quality = Quality.Q35
+        if (on && quality == Quality.ORIGINAL) quality = Quality.Q40
     }
     private val historyStore = History(app)
     val history = mutableStateListOf<HistoryItem>().apply { addAll(historyStore.load()) }
@@ -73,7 +74,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     /** Sharpening needs a re-encode; with "original" chosen, switch to the best bitrate. */
     fun pickSharpen(s: Sharpen) {
         sharpen = s
-        if (s != Sharpen.NONE && quality == Quality.ORIGINAL) quality = Quality.Q35
+        if (s != Sharpen.NONE && quality == Quality.ORIGINAL) quality = Quality.Q40
     }
     val isOver4k get() = report?.video?.let { maxOf(it.width, it.height) > 3840 } == true
     fun pickQuality(q: Quality) {
@@ -120,8 +121,9 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         .putBoolean("color", colorBoost).putBoolean("keepOrig", keepOriginal).putFloat("musicVol", musicVol).putFloat("origVol", originalVol).apply()
     private fun applySavedSettings() {
         if (!prefs.contains("quality")) { presetBest(); return }
-        quality = runCatching { Quality.valueOf(prefs.getString("quality", "Q35")!!) }.getOrDefault(Quality.Q35)
-        if (quality == Quality.ORIGINAL && isOver4k) quality = Quality.Q35
+        quality = runCatching { Quality.valueOf(prefs.getString("quality", "Q40")!!) }.getOrDefault(Quality.Q40)
+        if (!prefs.getBoolean("v40", false)) { if (quality == Quality.Q35) quality = Quality.Q40; prefs.edit().putBoolean("v40", true).apply() }
+        if (quality == Quality.ORIGINAL && isOver4k) quality = Quality.Q40
         sharpen = if (sharpenBlocked != null) Sharpen.NONE else runCatching { Sharpen.valueOf(prefs.getString("sharpen", "LIGHT")!!) }.getOrDefault(Sharpen.LIGHT)
         colorBoost = sharpenBlocked == null && prefs.getBoolean("color", false)
         if (quality == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false }
@@ -177,10 +179,10 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     }
     val qualityLabel get() = when {
         quality == Quality.ORIGINAL -> "الأصل بدون ضغط"
-        quality == Quality.Q35 && sharpen == (if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE) && !colorBoost -> "أفضل جودة"
+        quality == Quality.Q40 && sharpen == (if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE) && !colorBoost -> "أفضل جودة"
         else -> "مخصص · ${quality.mbps} Mbps"
     }
-    fun presetBest() { quality = Quality.Q35; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
+    fun presetBest() { quality = Quality.Q40; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
     fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false } }
     fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound(); resetTrim() }
 

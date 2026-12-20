@@ -168,7 +168,7 @@ private fun HomeScreen(vm: FrameViewModel, openStudio: () -> Unit, openCompare: 
                 colors = ButtonDefaults.buttonColors(containerColor = Pink)) {
                 Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text("أفضل جودة", fontWeight = FontWeight.Bold, fontSize = 17.sp)
             }
-            Text("35 Mbps + حدة خفيفة + MKM 1 — أفضل نتيجة في اختباراتنا.", color = Muted, fontSize = 13.sp)
+            Text("40 Mbps + حدة خفيفة + MKM 1 — أفضل نتيجة في اختباراتنا.", color = Muted, fontSize = 13.sp)
             var advanced by rememberSaveable { mutableStateOf(false) }
             TextButton(onClick = { advanced = !advanced }) {
                 Icon(if (advanced) Icons.Default.ExpandLess else Icons.Default.Tune, null); Spacer(Modifier.width(6.dp))
