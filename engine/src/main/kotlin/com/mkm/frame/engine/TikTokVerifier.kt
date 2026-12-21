@@ -25,7 +25,7 @@ enum class Verdict { PASS_IDENTICAL, PASS, PARTIAL, FAIL }
 
 data class VerificationResult(
     val verdict: Verdict, val post: PostInfo, val served: FileReport?, val servedSha256: String?,
-    val preparedSha256: String?, val lines: List<String>,
+    val preparedSha256: String?, val lines: List<String>, val method: MethodGuess? = null,
 ) {
     fun toArabic() = buildString {
         appendLine(when (verdict) {
@@ -187,6 +187,8 @@ class TikTokVerifier(private val cookieHeader: String? = null) {
             sha = Analyzer.fileSha256(served)
             prepSha = prepared?.let { Analyzer.fileSha256(it) }
         }
+        val method = runCatching { Inspect.detectMethod(head?.first ?: served) }.getOrNull()
+        method?.let { lines += "طريقة التجهيز: ${it.title} — ${it.detail}" }
         val v = rep.video
         lines += "النسخة المنزّلة فعليًا: ${v?.width}×${v?.height} · ${v?.frames} إطار / ${"%.3f".format(v?.durationSec ?: 0.0)} ث = ${"%.3f".format(v?.fps ?: 0.0)} fps · ${"%.2f".format(v?.bitrateMbps ?: 0.0)} Mbps · ${v?.profile}"
         v?.color?.let { lines += "الألوان في النسخة المعروضة: ${it.primariesName} / ${it.transferName}" }
@@ -200,6 +202,6 @@ class TikTokVerifier(private val cookieHeader: String? = null) {
             post.servedAsOriginal || ok4k -> Verdict.PARTIAL
             else -> Verdict.FAIL
         }
-        return VerificationResult(verdict, post, rep, sha, prepSha, lines)
+        return VerificationResult(verdict, post, rep, sha, prepSha, lines, method)
     }
 }

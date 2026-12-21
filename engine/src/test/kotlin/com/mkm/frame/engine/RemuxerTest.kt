@@ -61,6 +61,8 @@ class RemuxerTest {
             // Same decoder behaviour as the PureFrame/Zilem reference files: PCE accepted, no rate mismatch.
             val (_, warn) = run("ffmpeg", "-v", "warning", "-i", dst.path, "-map", "0:a", "-f", "null", "-")
             assertTrue("Sample rate index" !in warn, warn)
+            assertEquals("tail", Inspect.detectMethod(dst).key, "MKM 1 must be detected")
+            assertEquals("none", Inspect.detectMethod(src).key, "source must not be flagged")
             println("✔ ${src.name}: reference layout $layout")
         }
     }
@@ -77,6 +79,7 @@ class RemuxerTest {
         assertEquals(framemd5(dst, "0:a:0"), framemd5(dst, "0:a:1"), "both audio tracks must carry the same data")
         val (code, err) = run("ffmpeg", "-v", "error", "-i", dst.path, "-map", "0", "-f", "null", "-")
         assertEquals(0, code); assertTrue(err.isBlank(), "decode errors: $err")
+        assertEquals("dup", Inspect.detectMethod(dst).key)
         println("✔ MKM 2: video + 2× audio, silent tail decodes cleanly")
     }
 

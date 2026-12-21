@@ -64,7 +64,15 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = UiAccent, secondary = UiAccent, background = UiBg, surface = UiCard, surfaceContainerLow = UiCard, onSurface = UiText, onSurfaceVariant = UiMuted, outline = UiLine)) {
+            val dark = ThemeState.dark
+            LaunchedEffect(dark) {
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark; isAppearanceLightNavigationBars = !dark
+                }
+            }
+            val scheme = if (dark) darkColorScheme(primary = UiAccent, secondary = UiAccent, background = UiBg, surface = UiCard, surfaceContainerLow = UiCard, onSurface = UiText, onSurfaceVariant = UiMuted, outline = UiLine, onPrimary = UiOnAccent)
+                else lightColorScheme(primary = UiAccent, secondary = UiAccent, background = UiBg, surface = UiCard, surfaceContainerLow = UiCard, onSurface = UiText, onSurfaceVariant = UiMuted, outline = UiLine, onPrimary = UiOnAccent)
+            MaterialTheme(colorScheme = scheme) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     var screen by rememberSaveable { mutableStateOf("home") }
                     val showWeb = screen == "studio"
@@ -80,10 +88,12 @@ class MainActivity : ComponentActivity() {
                         when {
                             screen == "studio" -> StudioScreen(vm) { screen = "home" }
                             screen == "compare" -> CompareScreen(vm) { screen = "home" }
-                            screen == "history" -> HistoryV2(vm) { screen = "home" }
-                            vm.working -> WorkingV2(vm)
+                            screen == "history" -> HistoryV2(vm, openInspect = { screen = "inspect" }) { screen = "home" }
+                            screen == "inspect" -> InspectScreen(vm) { screen = "home" }
+                            vm.working || vm.batchTotal > 1 -> WorkingV2(vm)
+                            vm.batchDone.size > 1 -> BatchDoneScreen(vm)
                             vm.prepared != null -> DoneV2(vm, openCompare = { screen = "compare"; vm.loadCompare() }, openInApp = { screen = "studio" })
-                            else -> HomeV2(vm, openHistory = { screen = "history" })
+                            else -> HomeV2(vm, openHistory = { screen = "history" }, openInspect = { screen = "inspect" }, openCompare = { screen = "compare" })
                         }
                     }
                 }
@@ -94,10 +104,28 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handleShare(intent) }
 
     private fun handleShare(i: Intent?) {
-        if (i?.action != Intent.ACTION_SEND) return
-        val uri = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        else @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM)
-        uri?.let { vm.pick(it) }
+        if (i == null || vm.working) return
+        val quick = i.component?.className?.endsWith("QuickShare") == true
+        val uris: List<Uri> = when (i.action) {
+            Intent.ACTION_SEND -> listOfNotNull(if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM))
+            Intent.ACTION_SEND_MULTIPLE -> (if (Build.VERSION.SDK_INT >= 33) i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
+            else -> emptyList()
+        }
+        if (uris.isEmpty()) return
+        // "MKM Frame · جهّز بأفضل جودة": start right away with the best settings.
+        vm.autoStart = quick
+        if (uris.size == 1 && !quick) vm.pick(uris[0]) else vm.prepareBatch(uris)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Android lets an app read the clipboard only while it has focus.
+        if (hasFocus) runCatching {
+            val cm = getSystemService(android.content.ClipboardManager::class.java)
+            vm.onClipboard(cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString())
+        }
     }
 }
 

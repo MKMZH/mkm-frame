@@ -71,7 +71,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     }
     private val historyStore = History(app)
     val history = mutableStateListOf<HistoryItem>().apply { addAll(historyStore.load()) }
-    private var preparedSettings = ""
+    var preparedSettings by mutableStateOf(""); private set
 
     /** Sharpening needs a re-encode; with "original" chosen, switch to the best bitrate. */
     fun pickSharpen(s: Sharpen) {
@@ -82,7 +82,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     fun pickQuality(q: Quality) {
         if (q == Quality.ORIGINAL && isOver4k) return
         quality = q
-        if (q == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false }
+        if (q == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false; stabilize = false; autoLight = false; denoise = false; overlayText = "" }
     }
     val sharpenBlocked: String? get() {
         val v = report?.video ?: return null
@@ -120,7 +120,9 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- remembered settings ----------
     private val prefs = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
     private fun saveSettings() = prefs.edit().putString("method", method.name).putString("quality", quality.name).putString("sharpen", sharpen.name)
-        .putBoolean("color", colorBoost).putBoolean("keepOrig", keepOriginal).putFloat("musicVol", musicVol).putFloat("origVol", originalVol).apply()
+        .putBoolean("color", colorBoost).putBoolean("keepOrig", keepOriginal).putFloat("musicVol", musicVol).putFloat("origVol", originalVol)
+        .putBoolean("stab", stabilize).putBoolean("light", autoLight).putBoolean("denoise", denoise)
+        .putBoolean("aClean", audioClean).putBoolean("aNorm", audioNormalize).putString("textPos", textPos.name).apply()
     private fun applySavedSettings() {
         if (!prefs.contains("quality")) { presetBest(); return }
         quality = runCatching { Quality.valueOf(prefs.getString("quality", "Q40")!!) }.getOrDefault(Quality.Q40)
@@ -131,7 +133,48 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         if (quality == Quality.ORIGINAL) { sharpen = Sharpen.NONE; colorBoost = false }
         method = runCatching { Method.valueOf(prefs.getString("method", "MKM1")!!) }.getOrDefault(Method.MKM1)
         keepOriginal = prefs.getBoolean("keepOrig", false); musicVol = prefs.getFloat("musicVol", 1f); originalVol = prefs.getFloat("origVol", 0.35f)
+        stabilize = prefs.getBoolean("stab", false); autoLight = prefs.getBoolean("light", false); denoise = prefs.getBoolean("denoise", false)
+        audioClean = prefs.getBoolean("aClean", false); audioNormalize = prefs.getBoolean("aNorm", false)
+        textPos = runCatching { TextPos.valueOf(prefs.getString("textPos", "BOTTOM")!!) }.getOrDefault(TextPos.BOTTOM)
+        if (quality == Quality.ORIGINAL && videoFxOn) quality = Quality.Q40
     }
+
+    // ---------- picture & sound extras ----------
+    var stabilize by mutableStateOf(false)
+    var autoLight by mutableStateOf(false)
+    var denoise by mutableStateOf(false)
+    var overlayText by mutableStateOf("")
+    var textPos by mutableStateOf(TextPos.BOTTOM)
+    var textSize by mutableStateOf(1f)
+    var audioClean by mutableStateOf(false)
+    var audioNormalize by mutableStateOf(false)
+    /** Any of these needs the video re-encoded. */
+    val videoFxOn get() = stabilize || autoLight || denoise || overlayText.isNotBlank()
+    val audioFxOn get() = audioClean || audioNormalize
+    val hasAudio get() = report?.audio != null
+    fun setVideoFx(stab: Boolean = stabilize, light: Boolean = autoLight, dn: Boolean = denoise) {
+        stabilize = stab; autoLight = light; denoise = dn
+        if (videoFxOn && quality == Quality.ORIGINAL) quality = Quality.Q40
+    }
+    fun setText(t: String) { overlayText = t.take(120); if (videoFxOn && quality == Quality.ORIGINAL) quality = Quality.Q40 }
+    val extrasLabel get() = listOfNotNull("تثبيت".takeIf { stabilize }, "إضاءة".takeIf { autoLight }, "تنظيف".takeIf { denoise },
+        "نص".takeIf { overlayText.isNotBlank() }).joinToString("، ").ifEmpty { "بدون" }
+
+    // ---------- captions ----------
+    var caption by mutableStateOf(prefs.getString("caption", "") ?: "")
+    val templates = mutableStateListOf<String>().apply {
+        runCatching { val a = org.json.JSONArray(prefs.getString("templates", "[]")); for (i in 0 until a.length()) add(a.getString(i)) }
+        if (isEmpty()) addAll(listOf("#fyp #4k #اكسبلور", "#تصويري #4k #fyp"))
+    }
+    private fun saveTemplates() = prefs.edit().putString("templates", org.json.JSONArray(templates.toList()).toString()).apply()
+    fun saveCaption() = prefs.edit().putString("caption", caption).apply()
+    fun addTemplate() { val c = caption.trim(); if (c.isNotEmpty() && c !in templates) { templates.add(0, c); saveTemplates() } }
+    fun removeTemplate(t: String) { templates.remove(t); saveTemplates() }
+    fun useTemplate(t: String) { caption = if (caption.isBlank()) t else caption.trimEnd() + " " + t; saveCaption() }
+
+    // ---------- theme ----------
+    fun setDark(d: Boolean) { ThemeState.dark = d; prefs.edit().putBoolean("dark", d).apply() }
+    init { ThemeState.dark = app.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE).getBoolean("dark", true) }
 
     // ---------- storage cleanup ----------
     data class Storage(val count: Int, val bytes: Long)
@@ -193,8 +236,8 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
 
     fun presetBest() { quality = Quality.Q40; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
     fun preset1080() { quality = Quality.HD1080; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
-    fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false } }
-    fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound(); resetTrim() }
+    fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false; stabilize = false; autoLight = false; denoise = false; overlayText = "" } }
+    fun newVideo() { sourceUri = null; report = null; prepared = null; preparedReport = null; thumb = null; error = null; removeSound(); resetTrim(); overlayText = ""; batchDone.clear(); results.clear(); link = "" }
 
     private fun loadThumb(uri: Uri) {
         viewModelScope.launch {
@@ -270,19 +313,26 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     var compareError by mutableStateOf<String?>(null); private set
     var compareInfo by mutableStateOf(""); private set
 
+    var compareTitle by mutableStateOf("قبل وبعد"); private set
     fun loadCompare() {
-        val uri = sourceUri ?: return; val out = prepared ?: return
-        compareBefore = null; compareAfter = null; compareError = null
+        val out = prepared ?: return
+        val durUs = ((preparedReport?.video?.durationSec ?: 2.0) * 1e6).toLong()
+        val t = durUs / 2
+        loadCompareFor(out, t, (if (trimmed) trimStartMs * 1000 else 0L) + t, "قبل وبعد")
+    }
+
+    /** Frame at [outUs] of [out] next to the original at [srcUs]. */
+    fun loadCompareFor(out: File, outUs: Long, srcUs: Long, title: String) {
+        val uri = sourceUri ?: return
+        compareBefore = null; compareAfter = null; compareError = null; compareTitle = title
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     val mb = android.media.MediaMetadataRetriever().apply { setDataSource(out.path) }
-                    val durUs = (mb.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 2000L) * 1000
-                    val t = durUs / 2
-                    val after = mb.getFrameAtTime(t, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: error("تعذر قراءة لقطة من الملف المجهّز")
+                    val after = mb.getFrameAtTime(outUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: error("تعذر قراءة لقطة من الملف المجهّز")
                     mb.release()
                     val ma = android.media.MediaMetadataRetriever().apply { setDataSource(ctx, uri) }
-                    var before = ma.getScaledFrameAtTime(t, android.media.MediaMetadataRetriever.OPTION_CLOSEST, after.width.coerceAtLeast(after.height), after.width.coerceAtLeast(after.height))
+                    var before = ma.getScaledFrameAtTime(srcUs, android.media.MediaMetadataRetriever.OPTION_CLOSEST, after.width.coerceAtLeast(after.height), after.width.coerceAtLeast(after.height))
                         ?: error("تعذر قراءة لقطة من الأصل")
                     val rot = ma.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                     ma.release()
@@ -293,7 +343,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (before.width != after.width || before.height != after.height)
                         before = android.graphics.Bitmap.createScaledBitmap(before, after.width, after.height, true)
-                    compareInfo = "اللقطة عند الثانية %.1f".format(t / 1e6)
+                    compareInfo = "اللقطة عند الثانية %.1f".format(srcUs / 1e6)
                     compareBefore = before; compareAfter = after
                 }
             } catch (e: Throwable) { compareError = "تعذر المقارنة: ${e.message ?: e.javaClass.simpleName}" }
@@ -356,124 +406,294 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         return ByteSource(FileInputStream(pfd.fileDescriptor).channel, pfd)
     }
 
-    fun pick(uri: Uri) {
+    fun pick(uri: Uri) { viewModelScope.launch { load(uri) } }
+
+    /** Reads the video and applies the remembered settings. Returns false if it couldn't be read. */
+    private suspend fun load(uri: Uri): Boolean {
         sourceUri = uri; report = null; prepared = null; preparedReport = null; savedTo = null; error = null; thumb = null
+        results.clear(); link = ""; overlayText = ""; coverSaved = null; previewFile = null
         loadThumb(uri)
-        sourceName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
+        sourceName = withContext(Dispatchers.IO) {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
         } ?: "video.mp4"
+        busy = "جاري تحليل الفيديو…"
+        var ok = false
+        try {
+            report = withContext(Dispatchers.IO) { openSource(uri).use { Analyzer.analyze(it) } }
+            durationSec = report?.video?.durationSec ?: 0.0
+            applySavedSettings()   // last used settings, or "best quality" the first time
+            resetTrim()
+            ok = true
+        } catch (e: Exception) { error = "تعذر تحليل الملف: ${e.message}" }
+        busy = null
+        return ok
+    }
+
+    // ---------- several videos in a row ----------
+    val batchDone = mutableStateListOf<File>()
+    var batchIndex by mutableStateOf(0); private set
+    var batchTotal by mutableStateOf(0); private set
+    /** Prepares every video with the current settings (no trim / song, those belong to one clip). */
+    fun prepareBatch(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) { viewModelScope.launch { if (load(uris[0]) && autoStart) { autoStart = false; presetBest(); runPrepare() } }; return }
         viewModelScope.launch {
-            busy = "جاري تحليل الفيديو…"
-            try {
-                report = withContext(Dispatchers.IO) { openSource(uri).use { Analyzer.analyze(it) } }
-                val v = report?.video
-                val over4k = v != null && maxOf(v.width, v.height) > 3840
-                durationSec = v?.durationSec ?: 0.0
-                applySavedSettings()   // last used settings, or "best quality" the first time
-                resetTrim()
+            batchDone.clear(); batchTotal = uris.size
+            val failed = mutableListOf<String>()
+            for ((i, u) in uris.withIndex()) {
+                batchIndex = i + 1
+                if (!load(u)) { failed += sourceName; continue }
+                if (autoStart) presetBest()
+                removeSound(); overlayText = ""
+                if (runPrepare(batch = true)) prepared?.let { batchDone += it } else failed += sourceName
             }
-            catch (e: Exception) { error = "تعذر تحليل الملف: ${e.message}" }
-            busy = null
+            autoStart = false
+            batchTotal = 0
+            if (failed.isNotEmpty()) error = "ما تجهّز: ${failed.joinToString("، ")}"
+            FrameService.finish(ctx, "✅ جهزت ${batchDone.size} من ${uris.size} مقاطع")
+        }
+    }
+    /** Set by the "جهّز بأفضل جودة" share target: start right after the video is read. */
+    var autoStart = false
+
+    fun prepare() { viewModelScope.launch { runPrepare() } }
+
+    private suspend fun runPrepare(batch: Boolean = false): Boolean {
+        val uri = sourceUri ?: return false
+        error = null; savedTo = null; progress = 0f; busy = "جاري التجهيز…"
+        working = true; startedAt = System.currentTimeMillis()
+        val encode = quality != Quality.ORIGINAL || videoFxOn
+        if (quality == Quality.ORIGINAL && encode) quality = Quality.Q40
+        val audioJob = soundUri != null || (audioFxOn && hasAudio)
+        stages.clear()
+        stages += StageItem("تحليل المقطع", 2)
+        if (trimmed && !encode) stages += StageItem("قص المقطع", 0)
+        if (stabilize) stages += StageItem("قياس الاهتزاز", 0)
+        if (encode) stages += StageItem(if (sharpen != Sharpen.NONE || colorBoost || videoFxOn) "الضغط وتحسين الصورة" else "ضغط الفيديو بدقة 4K", 0)
+        if (audioJob) stages += StageItem(if (soundUri != null) "تركيب الصوت" else "تحسين الصوت", 0)
+        stages += StageItem("تجهيز ${method.title.substringBefore(" (")}", 0)
+        stages += StageItem("الحفظ في التنزيلات", 0)
+        var si = 1
+        stage(si)
+        saveSettings()
+        val tStart = if (trimmed) trimStartMs * 1000 else 0L
+        val tEnd = if (trimmed && trimEndMs > 0) trimEndMs * 1000 else Long.MAX_VALUE
+        FrameService.start(ctx, if (batchTotal > 1) "جاري تجهيز $batchIndex من $batchTotal" else "جاري تجهيز ${sourceName}")
+        var ok = false
+        try {
+            val dir = File(ctx.filesDir, "prepared").apply { mkdirs(); if (!batch || batchIndex <= 1) listFiles()?.forEach { it.delete() } }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val out = File(dir, "MKM_Frame_$stamp.mp4")
+            withContext(Dispatchers.IO) {
+                val opt = RemuxOptions(referenceTail = method == Method.MKM1, duplicateAudio = method == Method.MKM2)
+                val sound = if (audioJob) SoundPlan(soundUri, soundStartMs, soundEndMs, musicVol, keepOriginal, originalVol,
+                    clean = audioClean, normalize = audioNormalize) else null
+                fun report(p: Float) { progress = p; FrameService.progress(ctx, "جاري التجهيز ${(p * 100).toInt()}%", (p * 100).toInt()) }
+                // 1) video: untouched, cut without re-encoding, or re-encoded
+                var videoFile: File? = null
+                if (trimmed && !encode) {
+                    busy = "جاري قص المقطع (بدون إعادة ترميز)…"
+                    val tmp = File(ctx.cacheDir, "trimmed.mp4").apply { delete() }
+                    val real = TrimCopier.copy(ctx, uri, tStart, tEnd, tmp)
+                    if (tStart - real > 300_000) error = "القص بدون ضغط يبدأ من أقرب نقطة مفتاحية — بدأ قبل اختيارك بـ %.1f ث".format((tStart - real) / 1e6)
+                    videoFile = tmp
+                    si++; stage(si)
+                }
+                if (encode) {
+                    val span = if (sound != null) 0.85f else 0.97f
+                    val stabShare = if (stabilize) 0.25f else 0f
+                    val stab = if (stabilize) {
+                        busy = "جاري قياس اهتزاز المقطع…"
+                        Stabilizer.analyze(ctx, uri, tStart, tEnd) { report(it * stabShare * span) }.also { si++; stage(si) }
+                    } else null
+                    busy = if (smooth60 && canSmooth) "جاري ضغط الفيديو بدقة 4K و60 إطار (${quality.mbps} Mbps)… قد يأخذ دقائق" else "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
+                    val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
+                    val fx = buildFx(uri, stab)
+                    val tc = Transcoder(ctx)
+                    tc.run(uri, tmp, quality.mbps * 1_000_000, fx, maxLongSide = quality.maxLong, trimStartUs = tStart, trimEndUs = tEnd, maxFps = if (smooth60 && canSmooth) 60 else 0) {
+                        report((stabShare + it * (1 - stabShare)) * span)
+                    }
+                    tc.note?.let { error = it }
+                    videoFile = tmp
+                    si++; stage(si)
+                }
+                // 2) sound: new soundtrack and/or cleaned sound, video samples copied as they are
+                if (sound != null) {
+                    busy = if (soundUri != null) "جاري تركيب الصوت (الفيديو ما ينلمس)…" else "جاري تحسين الصوت…"
+                    val withSound = File(ctx.cacheDir, "with_sound.mp4").apply { delete() }
+                    val vs = videoFile?.let { AudioMixer.Source.OfFile(it) } ?: AudioMixer.Source.OfUri(uri)
+                    val base = progress ?: 0f
+                    try {
+                        AudioMixer.apply(ctx, vs, sound, withSound) { report(base + (0.97f - base) * it) }
+                        videoFile?.delete()
+                        videoFile = withSound
+                    } catch (e: Exception) {
+                        if (soundUri != null) throw e
+                        withSound.delete(); error = "تعذر تحسين الصوت (${e.message}) — بقي الصوت الأصلي"
+                    }
+                    si++; stage(si)
+                }
+                // 3) container (MKM 1)
+                busy = "جاري ترتيب الحاوية…"
+                val vf = videoFile
+                if (vf == null) {
+                    openSource(uri).use { src -> Remuxer.remux(src, out, opt) { done, total -> progress = if (total > 0) done.toFloat() / total else null } }
+                } else {
+                    try { Remuxer.remux(vf, out, opt) }
+                    catch (e: Exception) {
+                        vf.copyTo(out, overwrite = true)
+                        error = "تعذر تطبيق MKM 1 على الناتج (${e.message}) — حُفظ الملف كما هو"
+                    }
+                    vf.delete()
+                }
+            }
+            prepared = out
+            preparedSettings = listOfNotNull(method.title.substringBefore(" ("), quality.title.substringBefore(" ("),
+                "60 إطار".takeIf { encode && smooth60 && canSmooth },
+                sharpen.takeIf { it != Sharpen.NONE && encode }?.let { "حدة ${it.title}" },
+                "ألوان محسّنة".takeIf { colorBoost && encode },
+                "تثبيت".takeIf { stabilize }, "إضاءة".takeIf { autoLight }, "تنظيف الصورة".takeIf { denoise }, "نص".takeIf { overlayText.isNotBlank() },
+                "تنظيف الصوت".takeIf { audioClean && hasAudio }, "توحيد الصوت".takeIf { audioNormalize && hasAudio },
+                soundUri?.let { "صوت: $soundName" },
+                "مقصوص".takeIf { trimmed }).joinToString(" · ")
+            preparedReport = withContext(Dispatchers.IO) { Analyzer.analyze(out) }
+            si++; stage(si)
+            busy = "جاري الحفظ في التنزيلات…"
+            savedTo = withContext(Dispatchers.IO) { saveToDownloads(out) }
+            ok = true
+            stage(stages.size)
+        } catch (e: Throwable) {
+            val extra = (e as? android.media.MediaCodec.CodecException)?.diagnosticInfo ?: ""
+            val where = e.stackTrace.firstOrNull { it.className.startsWith("com.mkm") }?.let { " @${it.fileName}:${it.lineNumber}" } ?: ""
+            error = "فشل التجهيز: ${e.javaClass.simpleName}${e.message?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""} $extra$where"
+        }
+        progress = null; busy = null; working = false
+        if (!batch) FrameService.finish(ctx, if (ok) "✅ الفيديو جاهز للنشر" else "❌ فشل التجهيز — افتح التطبيق للتفاصيل")
+        return ok
+    }
+
+    private fun buildFx(uri: Uri, stab: StabPath?): VideoFx {
+        val blocked = sharpenBlocked != null
+        return VideoFx(
+            sharpen = if (blocked) 0f else sharpen.amount,
+            color = if (colorBoost && !blocked) 1f else 0f,
+            light = if (autoLight) AutoLight.amountFor(ctx, uri) else 0f,
+            denoise = if (denoise) 0.85f else 0f,
+            stab = stab,
+            text = overlayText.trim().takeIf { it.isNotEmpty() }?.let { TextSpec(it, textPos, textSize) },
+        )
+    }
+
+    // ---------- 3-second preview ----------
+    var previewFile by mutableStateOf<File?>(null); private set
+    var previewing3 by mutableStateOf(false); private set
+    var previewProgress by mutableStateOf(0f); private set
+    /** Runs the picture settings on 3 seconds of the clip so the result can be compared before the long job. */
+    fun preview3(onReady: () -> Unit) {
+        val uri = sourceUri ?: return
+        if (previewing3) return
+        viewModelScope.launch {
+            previewing3 = true; previewProgress = 0f; error = null
+            try {
+                val total = (durationSec * 1e6).toLong()
+                val base = if (trimmed) trimStartMs * 1000 else 0L
+                val start = (base + if (!trimmed && total > 6_000_000) total / 2 - 1_500_000 else 0L).coerceAtLeast(0)
+                val end = minOf(start + 3_000_000, if (trimmed && trimEndMs > 0) trimEndMs * 1000 else total)
+                val f = File(ctx.cacheDir, "preview3.mp4").apply { delete() }
+                withContext(Dispatchers.IO) {
+                    val stab = if (stabilize) Stabilizer.analyze(ctx, uri, start, end) { previewProgress = it * 0.3f } else null
+                    val q = if (quality == Quality.ORIGINAL) Quality.Q40 else quality
+                    Transcoder(ctx).run(uri, f, q.mbps * 1_000_000, buildFx(uri, stab), maxLongSide = q.maxLong, trimStartUs = start, trimEndUs = end,
+                        maxFps = if (smooth60 && canSmooth) 60 else 0) { previewProgress = (if (stab != null) 0.3f else 0f) + it * (if (stab != null) 0.7f else 1f) }
+                }
+                previewFile = f
+                loadCompareFor(f, 1_500_000L, start + 1_500_000L, "معاينة 3 ثواني")
+                onReady()
+            } catch (e: Throwable) { error = "تعذرت المعاينة: ${e.message ?: e.javaClass.simpleName}" }
+            previewing3 = false
         }
     }
 
-    fun prepare() {
-        val uri = sourceUri ?: return
+    // ---------- auto check after posting ----------
+    private var lastAutoLink: String? = null
+    var autoNote by mutableStateOf<String?>(null); private set
+    private val tiktokLink = Regex("""https?://(?:vm|vt|www|m)\.tiktok\.com/\S+""")
+    /** Called when the app comes back to the front: a TikTok link on the clipboard after preparing = check it. */
+    fun onClipboard(text: String?) {
+        val l = text?.let { tiktokLink.find(it)?.value } ?: return
+        if (l == lastAutoLink) return
+        lastAutoLink = l
+        if (inspecting) { inspectLink = l; inspect(); return }
+        if (prepared == null || busy != null) return
+        link = l
+        autoNote = "لقيت رابط منشور في الحافظة — أفحصه الحين"
+        verify(auto = true)
+    }
+
+    // ---------- check anyone's post ----------
+    var inspecting by mutableStateOf(false)
+    var inspectLink by mutableStateOf("")
+    var inspectResult by mutableStateOf<VerificationResult?>(null); private set
+    var inspectBusy by mutableStateOf(false); private set
+    fun inspect() {
+        val l = inspectLink.trim(); if (l.isEmpty() || inspectBusy) return
         viewModelScope.launch {
-            error = null; savedTo = null; progress = 0f; busy = "جاري التجهيز…"
-            working = true; startedAt = System.currentTimeMillis()
-            stages.clear()
-            stages += StageItem("تحليل المقطع", 2)
-            if (trimmed && quality == Quality.ORIGINAL) stages += StageItem("قص المقطع", 0)
-            if (quality != Quality.ORIGINAL) stages += StageItem(if (sharpen != Sharpen.NONE || colorBoost) "الضغط وتحسين الصورة" else "ضغط الفيديو بدقة 4K", 0)
-            if (soundUri != null) stages += StageItem("تركيب الصوت", 0)
-            stages += StageItem("تجهيز MKM 1", 0)
-            stages += StageItem("الحفظ في التنزيلات", 0)
-            var si = 1
-            stage(si)
-            saveSettings()
-            val tStart = if (trimmed) trimStartMs * 1000 else 0L
-            val tEnd = if (trimmed && trimEndMs > 0) trimEndMs * 1000 else Long.MAX_VALUE
-            FrameService.start(ctx, "جاري تجهيز ${sourceName}")
-            var ok = false
+            inspectBusy = true; inspectResult = null; error = null
             try {
-                val dir = File(ctx.filesDir, "prepared").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val out = File(dir, "MKM_Frame_$stamp.mp4")
-                withContext(Dispatchers.IO) {
-                    val opt = RemuxOptions(referenceTail = method == Method.MKM1, duplicateAudio = method == Method.MKM2)
-                    val sound = soundUri?.let { SoundPlan(it, soundStartMs, soundEndMs, musicVol, keepOriginal, originalVol) }
-                    // 1) video: untouched, cut without re-encoding, or re-encoded
-                    var videoFile: File? = null
-                    if (trimmed && quality == Quality.ORIGINAL) {
-                        busy = "جاري قص المقطع (بدون إعادة ترميز)…"
-                        val tmp = File(ctx.cacheDir, "trimmed.mp4").apply { delete() }
-                        val real = TrimCopier.copy(ctx, uri, tStart, tEnd, tmp)
-                        if (tStart - real > 300_000) error = "القص بدون ضغط يبدأ من أقرب نقطة مفتاحية — بدأ قبل اختيارك بـ %.1f ث".format((tStart - real) / 1e6)
-                        videoFile = tmp
-                        si++; stage(si)
-                    }
-                    if (quality != Quality.ORIGINAL) {
-                        busy = if (smooth60 && canSmooth) "جاري ضغط الفيديو بدقة 4K و60 إطار (${quality.mbps} Mbps)… قد يأخذ دقائق" else "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
-                        val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
-                        val amount = if (sharpenBlocked == null) sharpen.amount else 0f
-                        val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
-                        val tc = Transcoder(ctx)
-                        val span = if (sound != null) 0.85f else 0.97f
-                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col, maxLongSide = quality.maxLong, trimStartUs = tStart, trimEndUs = tEnd, maxFps = if (smooth60 && canSmooth) 60 else 0) {
-                            progress = it * span
-                            FrameService.progress(ctx, "جاري التجهيز ${(it * span * 100).toInt()}%", (it * span * 100).toInt())
-                        }
-                        tc.note?.let { error = it }
-                        videoFile = tmp
-                        si++; stage(si)
-                    }
-                    // 2) sound: new soundtrack, video samples copied as they are
-                    if (sound != null) {
-                        busy = "جاري تركيب الصوت (الفيديو ما ينلمس)…"
-                        val withSound = File(ctx.cacheDir, "with_sound.mp4").apply { delete() }
-                        val vs = videoFile?.let { AudioMixer.Source.OfFile(it) } ?: AudioMixer.Source.OfUri(uri)
-                        val base = progress ?: 0f
-                        AudioMixer.apply(ctx, vs, sound, withSound) { progress = base + (0.97f - base) * it }
-                        videoFile?.delete()
-                        videoFile = withSound
-                        si++; stage(si)
-                    }
-                    // 3) container (MKM 1)
-                    busy = "جاري ترتيب الحاوية…"
-                    val vf = videoFile
-                    if (vf == null) {
-                        openSource(uri).use { src -> Remuxer.remux(src, out, opt) { done, total -> progress = if (total > 0) done.toFloat() / total else null } }
-                    } else {
-                        try { Remuxer.remux(vf, out, opt) }
-                        catch (e: Exception) {
-                            vf.copyTo(out, overwrite = true)
-                            error = "تعذر تطبيق MKM 1 على الناتج (${e.message}) — حُفظ الملف كما هو"
-                        }
-                        vf.delete()
-                    }
-                }
-                prepared = out
-                preparedSettings = listOfNotNull(method.title.substringBefore(" ("), quality.title.substringBefore(" ("),
-                    sharpen.takeIf { it != Sharpen.NONE && quality != Quality.ORIGINAL }?.let { "حدة ${it.title}" },
-                    "ألوان محسّنة".takeIf { colorBoost && quality != Quality.ORIGINAL },
-                    soundUri?.let { "صوت: $soundName" },
-                    "مقصوص".takeIf { trimmed }).joinToString(" · ")
-                preparedReport = withContext(Dispatchers.IO) { Analyzer.analyze(out) }
-                si++; stage(si)
-                busy = "جاري الحفظ في التنزيلات…"
-                savedTo = withContext(Dispatchers.IO) { saveToDownloads(out) }
-                ok = true
-                stage(stages.size)
-            } catch (e: Throwable) {
-                val extra = (e as? android.media.MediaCodec.CodecException)?.diagnosticInfo ?: ""
-                val where = e.stackTrace.firstOrNull { it.className.startsWith("com.mkm") }?.let { " @${it.fileName}:${it.lineNumber}" } ?: ""
-                error = "فشل التجهيز: ${e.javaClass.simpleName}${e.message?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""} $extra$where"
-            }
-            progress = null; busy = null; working = false
-            FrameService.finish(ctx, if (ok) "✅ الفيديو جاهز للنشر" else "❌ فشل التجهيز — افتح التطبيق للتفاصيل")
+                val cookies = runCatching { CookieManager.getInstance().getCookie("https://www.tiktok.com") }.getOrNull()
+                val r = withContext(Dispatchers.IO) { TikTokVerifier(cookies).verify(l, null, ctx.cacheDir, 0.0) }
+                File(ctx.cacheDir, "served_${r.post.id}.mp4").delete()
+                inspectResult = r
+            } catch (e: Exception) { error = "تعذر الفحص: ${e.message}" }
+            inspectBusy = false
         }
     }
+
+    // ---------- cover ----------
+    var coverSaved by mutableStateOf<String?>(null); private set
+    suspend fun preparedFrameAt(ms: Long, size: Int = 480): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
+        val f = prepared ?: return@withContext null
+        runCatching {
+            val m = android.media.MediaMetadataRetriever().apply { setDataSource(f.path) }
+            val b = m.getScaledFrameAtTime(ms * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST, size, size)
+            m.release(); b
+        }.getOrNull()
+    }
+    val preparedDurationMs get() = ((preparedReport?.video?.durationSec ?: durationSec) * 1000).toLong()
+    /** Full-size frame + title, saved as a JPEG in Pictures/MKM Frame (TikTok Studio → Edit cover → Upload). */
+    fun saveCover(ms: Long, title: String, pos: TextPos) {
+        val f = prepared ?: return
+        viewModelScope.launch {
+            coverSaved = null
+            try {
+                coverSaved = withContext(Dispatchers.IO) {
+                    val m = android.media.MediaMetadataRetriever().apply { setDataSource(f.path) }
+                    val frame = m.getFrameAtTime(ms * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: error("تعذر أخذ اللقطة")
+                    m.release()
+                    val bm = frame.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+                    if (title.isNotBlank()) {
+                        val ov = TextOverlay.render(title.trim(), pos, bm.width, bm.height, 1.25f)
+                        android.graphics.Canvas(bm).drawBitmap(ov, null, android.graphics.Rect(0, 0, bm.width, bm.height), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+                    }
+                    val name = "MKM_Cover_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MKM Frame")
+                    }
+                    val u = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("تعذر الحفظ")
+                    ctx.contentResolver.openOutputStream(u)!!.use { bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, it) }
+                    "Pictures/MKM Frame/$name"
+                }
+            } catch (e: Throwable) { error = "تعذر حفظ الغلاف: ${e.message}" }
+        }
+    }
+
+    // ---------- history summary ----------
+    data class SettingStat(val settings: String, val total: Int, val good: Int)
+    val historyStats: List<SettingStat> get() = history.filter { it.settings.isNotBlank() }
+        .groupBy { it.settings.split(" · ").filter { p -> !p.startsWith("صوت:") && p != "مقصوص" }.joinToString(" · ") }
+        .map { (k, v) -> SettingStat(k, v.size, v.count { it.verdict.startsWith("PASS") || it.encodedType == "original" }) }
+        .sortedWith(compareByDescending<SettingStat> { it.good.toFloat() / it.total }.thenByDescending { it.total }).take(4)
 
     private fun saveToDownloads(f: File): String {
         val values = ContentValues().apply {
@@ -486,12 +706,12 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         return "Download/MKM Frame/${f.name}"
     }
 
-    fun verify() {
+    fun verify(auto: Boolean = false, attempt: Int = 0) {
         val l = link.trim(); if (l.isEmpty()) return
         viewModelScope.launch {
             error = null; busy = "جاري فحص النسخة اللي يعرضها TikTok…"
             try {
-                val cookies = CookieManager.getInstance().getCookie("https://www.tiktok.com")
+                val cookies = runCatching { CookieManager.getInstance().getCookie("https://www.tiktok.com") }.getOrNull()
                 val want = (preparedReport ?: report)?.video?.fps?.let { Math.round(it).toDouble() } ?: 120.0
                 val r = withContext(Dispatchers.IO) { TikTokVerifier(cookies).verify(l, prepared, ctx.cacheDir, want) }
                 results.add(0, r)
@@ -502,7 +722,17 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                 history.removeAll { it.postId == item.postId && item.postId.isNotEmpty() }
                 history.add(0, item); historyStore.save(history)
                 File(ctx.cacheDir, "served_${r.post.id}.mp4").delete()
-            } catch (e: Exception) { error = "تعذر الفحص: ${e.message}" }
+                val good = r.verdict == com.mkm.frame.engine.Verdict.PASS || r.verdict == com.mkm.frame.engine.Verdict.PASS_IDENTICAL
+                autoNote = null
+                // Right after posting TikTok may still be processing: look again once a little later.
+                if (!good && auto && attempt == 0) {
+                    autoNote = "تيك توك ممكن للحين يعالج المنشور — بفحصه مرة ثانية بعد دقيقة ونص"
+                    busy = null
+                    kotlinx.coroutines.delay(90_000)
+                    if (link.trim() == l) verify(auto = true, attempt = 1)
+                    return@launch
+                }
+            } catch (e: Exception) { error = "تعذر الفحص: ${e.message}"; autoNote = null }
             busy = null
         }
     }

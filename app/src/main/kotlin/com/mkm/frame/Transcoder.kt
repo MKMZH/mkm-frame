@@ -25,14 +25,14 @@ class Transcoder(private val ctx: Context) {
      * Tries the full pipeline first; if the phone's codecs produce nothing, retries without
      * B-frames, then without the GPU stage (no sharpening/colour), so the user still gets a file.
      */
-    fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, trimStartUs: Long = 0, trimEndUs: Long = Long.MAX_VALUE, maxFps: Int = 0, progress: (Float) -> Unit) {
+    fun run(uri: Uri, out: File, bitrate: Int, fx: VideoFx = VideoFx(), maxLongSide: Int = 3840, trimStartUs: Long = 0, trimEndUs: Long = Long.MAX_VALUE, maxFps: Int = 0, progress: (Float) -> Unit) {
         note = null
         val errors = mutableListOf<String>()
-        val plans = listOf(Triple(true, sharpen, color), Triple(false, sharpen, color), Triple(false, 0f, 0f)).distinct()
+        val plans = listOf(true to fx, false to fx, false to VideoFx()).distinct()
         for ((i, p) in plans.withIndex()) {
             try {
-                attempt(uri, out, bitrate, p.second, p.third, maxLongSide, p.first, trimStartUs, trimEndUs, maxFps, progress)
-                if (i == 2 && (sharpen > 0f || color > 0f)) note = "تعذر تحسين الحدة/الألوان على هذا المقطع، فجُهّز بدونها"
+                attempt(uri, out, bitrate, p.second, maxLongSide, p.first, trimStartUs, trimEndUs, maxFps, progress)
+                if (i == 2 && fx.any) note = "تعذر تطبيق تحسينات الصورة على هذا المقطع، فجُهّز بدونها"
                 return
             } catch (e: Throwable) {
                 errors += "${i + 1}: ${e.javaClass.simpleName} ${e.message ?: ""}".trim()
@@ -42,7 +42,7 @@ class Transcoder(private val ctx: Context) {
         throw IllegalStateException(errors.joinToString(" | "))
     }
 
-    private fun attempt(uri: Uri, out: File, bitrate: Int, sharpen: Float, color: Float, maxLongSide: Int, bFrames: Boolean, trimStartUs: Long, trimEndUs: Long, maxFps: Int, progress: (Float) -> Unit) {
+    private fun attempt(uri: Uri, out: File, bitrate: Int, fx: VideoFx, maxLongSide: Int, bFrames: Boolean, trimStartUs: Long, trimEndUs: Long, maxFps: Int, progress: (Float) -> Unit) {
         val vEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         val aEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         var decoder: MediaCodec? = null
@@ -77,7 +77,7 @@ class Transcoder(private val ctx: Context) {
             val ow = ((dw * scale).toInt() / 2) * 2
             val oh = ((dh * scale).toInt() / 2) * 2
             val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
-            val needsGpu = sharpen > 0f || color > 0f || ow != dw || oh != dh
+            val needsGpu = fx.any || ow != dw || oh != dh
             val hdrProfile = when (transfer) {
                 MediaFormat.COLOR_TRANSFER_ST2084 -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
                 else -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
@@ -88,7 +88,7 @@ class Transcoder(private val ctx: Context) {
             } ?: throw IllegalStateException("مشفّر الجوال لا يدعم HEVC بدقة ${ow}×$oh و$fps إطار")
             val encName = encInfo.name
             val keepHdr = srcHdr && !needsGpu && encInfo.getCapabilitiesForType(mime).profileLevels.any { it.profile == hdrProfile }
-            if (srcHdr && !keepHdr) note = "المقطع HDR وتحوّل لألوان عادية (${if (needsGpu) "بسبب التصغير أو تحسين الصورة" else "المشفّر لا يدعم HDR"})"
+            if (srcHdr && !keepHdr) note = "المقطع HDR وتحوّل لألوان عادية (${if (needsGpu) "بسبب التصغير أو تحسين الصورة أو النص" else "المشفّر لا يدعم HDR"})"
 
             val encFmt = MediaFormat.createVideoFormat(mime, ow, oh).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -114,7 +114,7 @@ class Transcoder(private val ctx: Context) {
             }
             val surface = encoder.createInputSurface()
             encoder.start()
-            if (needsGpu) sharp = GlSharpener(surface, dw, dh, ow, oh, sharpen, color)
+            if (needsGpu) sharp = GlSharpener(surface, dw, dh, ow, oh, fx)
             val decoderOut = sharp?.decoderSurface ?: surface
             val decFmt = MediaFormat(inFmt).apply {
                 if (keepHdr && android.os.Build.VERSION.SDK_INT >= 31) setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, transfer)

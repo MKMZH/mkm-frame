@@ -14,13 +14,15 @@ import java.nio.ByteOrder
 
 /** How the new sound is put on the video. The video frames themselves are never re-encoded here. */
 data class SoundPlan(
-    val uri: Uri,
+    val uri: Uri?,              // null = keep the video's own sound (only clean / level it)
     val startMs: Long,          // where the song starts
     val endLimitMs: Long,       // never read past this point (e.g. before the TikTok outro)
     val musicGain: Float,       // 0..1.5
     val keepOriginal: Boolean,
     val originalGain: Float,    // 0..1
     val fadeOutMs: Long = 1200,
+    val clean: Boolean = false,     // wind rumble + steady background noise (video's own sound only)
+    val normalize: Boolean = false, // steady loudness for the whole clip
 )
 
 object AudioMixer {
@@ -30,25 +32,41 @@ object AudioMixer {
     /** Builds the new soundtrack and writes [video]'s untouched video + that sound into [out]. */
     fun apply(ctx: Context, video: Source, plan: SoundPlan, out: File, progress: (Float) -> Unit) {
         val durUs = videoDurationUs(ctx, video)
-        if (durUs > 5L * 60 * 1_000_000) throw IllegalStateException("إضافة الصوت تدعم مقاطع حتى 5 دقائق")
+        if (durUs > 5L * 60 * 1_000_000) throw IllegalStateException("معالجة الصوت تدعم مقاطع حتى 5 دقائق — اطفِ خيارات الصوت للمقاطع الأطول")
         val samples = ((durUs * RATE) / 1_000_000L).toInt()
         val mix = FloatArray(samples * CH)
 
-        // 1) the song, from startMs, never beyond endLimitMs
-        val songLenUs = minOf(durUs, (plan.endLimitMs - plan.startMs) * 1000)
-        if (songLenUs <= 0) throw IllegalStateException("نقطة بداية الصوت بعد نهايته")
-        decodeInto(ctx, Source.OfUri(plan.uri), plan.startMs * 1000, songLenUs, mix, plan.musicGain) { progress(it * 0.4f) }
-        // 2) the video's own sound, if kept
-        if (plan.keepOriginal && plan.originalGain > 0f)
-            runCatching { decodeInto(ctx, video, 0, durUs, mix, plan.originalGain) { progress(0.4f + it * 0.2f) } }
-        // 3) fade out at the end of the song (or of the video)
-        val fadeEnd = minOf(samples, ((songLenUs * RATE) / 1_000_000L).toInt())
-        val fadeLen = ((plan.fadeOutMs * RATE) / 1000).toInt().coerceAtMost(fadeEnd)
-        for (i in 0 until fadeLen) {
-            val idx = fadeEnd - fadeLen + i
-            val g = 1f - i.toFloat() / fadeLen
-            mix[idx * 2] *= g; mix[idx * 2 + 1] *= g
+        val song = plan.uri
+        val songLenUs = if (song != null) minOf(durUs, (plan.endLimitMs - plan.startMs) * 1000) else durUs
+        // 1) the video's own sound: alone, or under the song
+        val ownGain = if (song == null) 1f else if (plan.keepOriginal) plan.originalGain else 0f
+        if (ownGain > 0f) {
+            if (song == null || !plan.clean) {
+                runCatching { decodeInto(ctx, video, 0, durUs, mix, ownGain) { progress(it * 0.3f) } }
+                    .onFailure { if (song == null) throw IllegalStateException("المقطع ما فيه صوت") }
+                if (plan.clean && song == null) { AudioFx.clean(mix); progress(0.4f) }
+            } else {
+                val own = FloatArray(mix.size)
+                runCatching { decodeInto(ctx, video, 0, durUs, own, ownGain) { progress(it * 0.3f) } }
+                AudioFx.clean(own)
+                for (i in mix.indices) mix[i] += own[i]
+            }
         }
+        // 2) the song, from startMs, never beyond endLimitMs
+        if (song != null) {
+            if (songLenUs <= 0) throw IllegalStateException("نقطة بداية الصوت بعد نهايته")
+            decodeInto(ctx, Source.OfUri(song), plan.startMs * 1000, songLenUs, mix, plan.musicGain) { progress(0.4f + it * 0.2f) }
+            // fade out at the end of the song (or of the video)
+            val fadeEnd = minOf(samples, ((songLenUs * RATE) / 1_000_000L).toInt())
+            val fadeLen = ((plan.fadeOutMs * RATE) / 1000).toInt().coerceAtMost(fadeEnd)
+            for (i in 0 until fadeLen) {
+                val idx = fadeEnd - fadeLen + i
+                val g = 1f - i.toFloat() / fadeLen
+                mix[idx * 2] *= g; mix[idx * 2 + 1] *= g
+            }
+        }
+        // 3) loudness
+        if (plan.normalize) AudioFx.normalize(mix) else AudioFx.limit(mix)
         val (frames, fmt) = encodeAac(mix) { progress(0.6f + it * 0.3f) }
         muxVideoWithAudio(ctx, video, frames, fmt, out)
         progress(1f)

@@ -35,7 +35,7 @@ fun CompareScreen(vm: FrameViewModel, close: () -> Unit) {
     var offset by remember { mutableStateOf(Offset.Zero) }
     Column(Modifier.fillMaxSize().background(Color.Black).statusBarsPadding().navigationBarsPadding()) {
         TopAppBar(
-            title = { Text("قبل وبعد", fontSize = 17.sp) },
+            title = { Text(vm.compareTitle, fontSize = 17.sp) },
             navigationIcon = { IconButton(onClick = close) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "رجوع") } },
             actions = { TextButton(onClick = { scale = 1f; offset = Offset.Zero }) { Text("إعادة الحجم") } },
         )
@@ -62,7 +62,7 @@ fun CompareScreen(vm: FrameViewModel, close: () -> Unit) {
                             Image(b.asImageBitmap(), "بعد", layer, contentScale = ContentScale.Fit)
                         }
                         Text("الأصل", color = Color.White, modifier = Modifier.align(Alignment.TopStart).padding(10.dp).background(Color.Black.copy(alpha = .5f)).padding(6.dp))
-                        Text("بعد التجهيز", color = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).background(Color.Black.copy(alpha = .5f)).padding(6.dp))
+                        Text(if (vm.compareTitle == "قبل وبعد") "بعد التجهيز" else "بالإعدادات", color = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).background(Color.Black.copy(alpha = .5f)).padding(6.dp))
                     }
                     Slider(value = split, onValueChange = { split = it }, modifier = Modifier.padding(horizontal = 16.dp))
                 }

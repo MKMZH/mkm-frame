@@ -29,6 +29,7 @@ fun main(args: Array<String>) {
             val fps = Analyzer.analyze(File(args[1])).video?.fps ?: error("no video")
             TimescalePatch.apply(File(args[1]), File(args[2]), fps).forEach(::println)
         }
+        "method" -> args.drop(1).forEach { f -> val m = Inspect.detectMethod(java.io.File(f)); println("$f: ${m.key} | ${m.title} | ${m.detail}") }
         "same" -> {
             ByteSource.open(File(args[1])).use { a -> ByteSource.open(File(args[2])).use { b ->
                 val ma = Mp4File(a); val mb = Mp4File(b)
