@@ -25,13 +25,13 @@ class Transcoder(private val ctx: Context) {
      * Tries the full pipeline first; if the phone's codecs produce nothing, retries without
      * B-frames, then without the GPU stage (no sharpening/colour), so the user still gets a file.
      */
-    fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, trimStartUs: Long = 0, trimEndUs: Long = Long.MAX_VALUE, progress: (Float) -> Unit) {
+    fun run(uri: Uri, out: File, bitrate: Int, sharpen: Float = 0f, color: Float = 0f, maxLongSide: Int = 3840, trimStartUs: Long = 0, trimEndUs: Long = Long.MAX_VALUE, maxFps: Int = 0, progress: (Float) -> Unit) {
         note = null
         val errors = mutableListOf<String>()
         val plans = listOf(Triple(true, sharpen, color), Triple(false, sharpen, color), Triple(false, 0f, 0f)).distinct()
         for ((i, p) in plans.withIndex()) {
             try {
-                attempt(uri, out, bitrate, p.second, p.third, maxLongSide, p.first, trimStartUs, trimEndUs, progress)
+                attempt(uri, out, bitrate, p.second, p.third, maxLongSide, p.first, trimStartUs, trimEndUs, maxFps, progress)
                 if (i == 2 && (sharpen > 0f || color > 0f)) note = "تعذر تحسين الحدة/الألوان على هذا المقطع، فجُهّز بدونها"
                 return
             } catch (e: Throwable) {
@@ -42,7 +42,7 @@ class Transcoder(private val ctx: Context) {
         throw IllegalStateException(errors.joinToString(" | "))
     }
 
-    private fun attempt(uri: Uri, out: File, bitrate: Int, sharpen: Float, color: Float, maxLongSide: Int, bFrames: Boolean, trimStartUs: Long, trimEndUs: Long, progress: (Float) -> Unit) {
+    private fun attempt(uri: Uri, out: File, bitrate: Int, sharpen: Float, color: Float, maxLongSide: Int, bFrames: Boolean, trimStartUs: Long, trimEndUs: Long, maxFps: Int, progress: (Float) -> Unit) {
         val vEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         val aEx = MediaExtractor().apply { setDataSource(ctx, uri, null) }
         var decoder: MediaCodec? = null
@@ -58,7 +58,12 @@ class Transcoder(private val ctx: Context) {
             val h = inFmt.getInteger(MediaFormat.KEY_HEIGHT)
             val durUs = if (inFmt.containsKey(MediaFormat.KEY_DURATION)) inFmt.getLong(MediaFormat.KEY_DURATION) else 0L
             val rotation = if (inFmt.containsKey(MediaFormat.KEY_ROTATION)) inFmt.getInteger(MediaFormat.KEY_ROTATION) else 0
-            val fps = if (inFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) runCatching { inFmt.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrElse { inFmt.getFloat(MediaFormat.KEY_FRAME_RATE).toInt() } else 120
+            val srcFpsRaw = if (inFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) runCatching { inFmt.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrElse { inFmt.getFloat(MediaFormat.KEY_FRAME_RATE).toInt() } else 120
+            // Smooth mode: drop frames evenly so a 120fps clip plays as 60fps (players can't keep up with 4K120).
+            val srcFps = srcFpsRaw
+            val fps = if (maxFps in 1 until srcFps) maxFps else srcFps
+            val stepUs = if (fps < srcFps) 1_000_000L / fps - 1_000_000L / srcFps / 2 else 0L
+            var nextKeepUs = Long.MIN_VALUE
 
             // HDR (HLG / HDR10 / HDR10+): keep it as 10-bit HDR — but only on the direct path,
             // because the GPU stage works in 8-bit and would flatten it.
@@ -154,7 +159,9 @@ class Transcoder(private val ctx: Context) {
                         // Rendering to the encoder surface keeps this frame's original timestamp.
                         // Some decoders report size 0 for surface output: render every non-EOS buffer.
                         val inWindow = info.presentationTimeUs >= trimStartUs && info.presentationTimeUs <= trimEndUs
-                        val render = (!eos || info.size > 0) && inWindow
+                        val keep = stepUs == 0L || info.presentationTimeUs >= nextKeepUs
+                        val render = (!eos || info.size > 0) && inWindow && keep
+                        if (render && stepUs > 0) nextKeepUs = info.presentationTimeUs + stepUs
                         decoder.releaseOutputBuffer(o, render)
                         if (render) { decoded++; sharp?.drawFrame(info.presentationTimeUs) }
                         if (eos) { encoder.signalEndOfInputStream(); decDone = true }

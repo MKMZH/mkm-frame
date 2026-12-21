@@ -186,6 +186,11 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         quality == Quality.Q40 && sharpen == (if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE) && !colorBoost -> "أفضل جودة"
         else -> "مخصص · ${quality.mbps} Mbps"
     }
+    /** 120fps sources: drop to 60fps so TikTok's player doesn't lag. */
+    var smooth60 by mutableStateOf(prefs.getBoolean("smooth60", true)); private set
+    val canSmooth get() = (report?.video?.fps ?: 0.0) > 65.0
+    fun pickSmooth60(v: Boolean) { smooth60 = v; prefs.edit().putBoolean("smooth60", v).apply() }
+
     fun presetBest() { quality = Quality.Q40; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
     fun preset1080() { quality = Quality.HD1080; sharpen = if (sharpenBlocked == null) Sharpen.LIGHT else Sharpen.NONE; colorBoost = false }
     fun presetOriginal() { if (!isOver4k) { quality = Quality.ORIGINAL; sharpen = Sharpen.NONE; colorBoost = false } }
@@ -409,13 +414,13 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         si++; stage(si)
                     }
                     if (quality != Quality.ORIGINAL) {
-                        busy = "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
+                        busy = if (smooth60 && canSmooth) "جاري ضغط الفيديو بدقة 4K و60 إطار (${quality.mbps} Mbps)… قد يأخذ دقائق" else "جاري ضغط الفيديو بدقة 4K وكل الإطارات (${quality.mbps} Mbps)… قد يأخذ دقائق"
                         val tmp = File(ctx.cacheDir, "encoded.mp4").apply { delete() }
                         val amount = if (sharpenBlocked == null) sharpen.amount else 0f
                         val col = if (colorBoost && sharpenBlocked == null) 1f else 0f
                         val tc = Transcoder(ctx)
                         val span = if (sound != null) 0.85f else 0.97f
-                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col, maxLongSide = quality.maxLong, trimStartUs = tStart, trimEndUs = tEnd) {
+                        tc.run(uri, tmp, quality.mbps * 1_000_000, amount, col, maxLongSide = quality.maxLong, trimStartUs = tStart, trimEndUs = tEnd, maxFps = if (smooth60 && canSmooth) 60 else 0) {
                             progress = it * span
                             FrameService.progress(ctx, "جاري التجهيز ${(it * span * 100).toInt()}%", (it * span * 100).toInt())
                         }

@@ -188,6 +188,15 @@ private fun QualitySheet(vm: FrameViewModel) {
     Choice("أفضل جودة (موصى به)", "40 Mbps + حدة خفيفة — أفضل نتيجة في اختباراتنا، بدون تقطيع", best) { vm.presetBest() }
     Choice("1080p فائق الحدة", "يصغّر 4K إلى 1080p أحدّ وأنظف · 25 Mbps — أخف على النت، وكل الإطارات", vm.quality == Quality.HD1080) { vm.preset1080() }
     Choice("الأصل بدون ضغط", if (vm.isOver4k) "غير متاح لمقاطع 8K" else "بدون أي تعديل — قد يقطّع إذا كان معدل البت عالي", vm.quality == Quality.ORIGINAL, enabled = !vm.isOver4k) { vm.presetOriginal() }
+    if (vm.canSmooth && vm.quality != Quality.ORIGINAL) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("تشغيل ناعم · 60 إطار", color = UiText, fontWeight = FontWeight.Bold)
+                Text("المقطع 120 إطار: يحوله 60 عشان ما يمشي بطيء في تيك توك. الحدة 4K كاملة", color = UiMuted, fontSize = 12.sp)
+            }
+            Switch(checked = vm.smooth60, onCheckedChange = { vm.pickSmooth60(it) })
+        }
+    }
     var adv by remember { mutableStateOf(!best && vm.quality != Quality.ORIGINAL && vm.quality != Quality.HD1080) }
     TextButton(onClick = { adv = !adv }) { Icon(if (adv) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = UiMuted); Text(" مخصص", color = UiMuted) }
     if (adv) {
