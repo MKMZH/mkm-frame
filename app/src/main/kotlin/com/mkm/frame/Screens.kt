@@ -101,7 +101,7 @@ fun HomeV2(vm: FrameViewModel, openHistory: () -> Unit, openInspect: () -> Unit,
     val ctx = LocalContext.current
     Column(Modifier.fillMaxSize().background(UiBg).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("MKM Frame", color = UiText, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+            Text("TokPure", color = UiText, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
             IconButton(onClick = { vm.setDark(!ThemeState.dark) }) { Icon(if (ThemeState.dark) Icons.Default.LightMode else Icons.Default.DarkMode, "الوضع", tint = UiMuted) }
             IconButton(onClick = openInspect) { Icon(Icons.AutoMirrored.Filled.ManageSearch, "افحص منشور", tint = UiMuted) }
             IconButton(onClick = openHistory) { Icon(Icons.Default.History, "السجل", tint = UiMuted) }
@@ -138,7 +138,7 @@ fun HomeV2(vm: FrameViewModel, openHistory: () -> Unit, openInspect: () -> Unit,
                         Text("اختر أكثر من مقطع، ويتجهزون ورا بعض بآخر إعداداتك", color = UiMuted, fontSize = 12.sp)
                     }
                 }
-                Text("ينرفع لتيك توك بدقة 4K، وكل المعالجة على جوالك.\nوتقدر من المعرض: مشاركة ← «جهّز بأفضل جودة».", color = UiMuted, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                Text("ينرفع لتيك توك بدقة 4K، وكل المعالجة على جوالك.\nوتقدر من المعرض: مشاركة ← «TokPure · جهّز بأفضل جودة».", color = UiMuted, fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             } else {
                 // Video card
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(UiCard)) {
@@ -538,7 +538,7 @@ private fun PublishSheet(vm: FrameViewModel, done: () -> Unit) {
     }
     Spacer(Modifier.height(4.dp))
     Text("في الاستوديو:", color = UiText, fontWeight = FontWeight.Bold)
-    Step(1, "من ⋮ في Chrome فعّل «موقع سطح المكتب»، واختر الملف من التنزيلات ← MKM Frame")
+    Step(1, "من ⋮ في Chrome فعّل «موقع سطح المكتب»، واختر الملف من التنزيلات ← TokPure")
     Step(2, "الصق الوصف (منسوخ جاهز)")
     Step(3, "شغّل «تحميلات عالية الجودة» واختر «الجميع»")
     Step(4, "انتظر لين «فحص المحتوى» يصير ✓، بعدين اضغط «نشر»")
@@ -566,7 +566,7 @@ private fun CoverSheet(vm: FrameViewModel) {
     var frame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(at) { delay(200); frame = vm.preparedFrameAt(at.toLong()) }
     Text("الغلاف", color = UiText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-    Text("اختر أحلى لقطة وأضف عنوان. ينحفظ صورة في الاستوديو ← MKM Frame، وفي تيك توك: «تعديل الغلاف» ← «رفع».", color = UiMuted, fontSize = 12.sp)
+    Text("اختر أحلى لقطة وأضف عنوان. ينحفظ صورة في الاستوديو ← TokPure، وفي تيك توك: «تعديل الغلاف» ← «رفع».", color = UiMuted, fontSize = 12.sp)
     Box(Modifier.fillMaxWidth().height(340.dp).clip(RoundedCornerShape(12.dp)).background(Color.Black), contentAlignment = Alignment.Center) {
         val f = frame
         if (f == null) CircularProgressIndicator(color = UiAccent) else {
@@ -598,7 +598,7 @@ fun BatchDoneScreen(vm: FrameViewModel) {
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             vm.error?.let { Notice(it, UiWarn) { vm.error = null } }
-            Text("كلها في التنزيلات ← MKM Frame. انشرها واحد واحد من الاستوديو.", color = UiMuted, fontSize = 13.sp)
+            Text("كلها في التنزيلات ← TokPure. انشرها واحد واحد من الاستوديو.", color = UiMuted, fontSize = 13.sp)
             vm.batchDone.forEach { f ->
                 Row(Modifier.fillMaxWidth().background(UiCard, RoundedCornerShape(14.dp)).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.CheckCircle, null, tint = UiGood); Spacer(Modifier.width(10.dp))
@@ -737,7 +737,7 @@ fun HistoryV2(vm: FrameViewModel, openInspect: () -> Unit, close: () -> Unit) {
         }
         if (confirm) AlertDialog(onDismissRequest = { confirm = false }, containerColor = UiCard,
             title = { Text("حذف الملفات المجهّزة؟", color = UiText) },
-            text = { Text("بيحذف المقاطع اللي جهّزها التطبيق من مجلد التنزيلات ← MKM Frame. مقاطعك الأصلية ما تنلمس، والمنشورة في تيك توك تبقى.", color = UiMuted) },
+            text = { Text("بيحذف المقاطع اللي جهّزها التطبيق من مجلد التنزيلات ← TokPure. مقاطعك الأصلية ما تنلمس، والمنشورة في تيك توك تبقى.", color = UiMuted) },
             confirmButton = { TextButton(onClick = { confirm = false; vm.cleanStorage() }) { Text("حذف", color = UiBad) } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("إلغاء") } })
         if (vm.history.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

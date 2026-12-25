@@ -153,7 +153,7 @@ private fun HomeScreen(vm: FrameViewModel, openStudio: () -> Unit, openCompare: 
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Column {
-            Text("MKM Frame", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Color.White)
+            Text("TokPure", fontSize = 28.sp, fontWeight = FontWeight.Black, color = Color.White)
             Text("ارفع مقاطعك لتيك توك بدقتها ومعدل إطاراتها الأصلي — كل شي على جوالك", color = Muted)
         }
 

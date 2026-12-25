@@ -42,7 +42,7 @@ class FrameService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             return Notification.Builder(ctx, if (ongoing) CH else "done")
                 .setSmallIcon(R.drawable.ic_stat_frame)
-                .setContentTitle("MKM Frame").setContentText(text)
+                .setContentTitle("TokPure").setContentText(text)
                 .setContentIntent(open).setOngoing(ongoing).setOnlyAlertOnce(true).setAutoCancel(!ongoing)
                 .apply { if (ongoing) setProgress(100, pct.coerceAtLeast(0), pct < 0) else setTimeoutAfter(60_000) }
                 .build()

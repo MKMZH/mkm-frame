@@ -182,7 +182,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     private fun myDownloads(): List<Pair<Uri, Long>> {
         val out = mutableListOf<Pair<Uri, Long>>()
         ctx.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.SIZE),
-            "${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?", arrayOf("Download/MKM Frame%", "MKM_Frame_%.mp4"), null)?.use { c ->
+            "(${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?) OR (${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?)", arrayOf("Download/MKM Frame%", "MKM_Frame_%.mp4", "Download/TokPure%", "TokPure_%.mp4"), null)?.use { c ->
             while (c.moveToNext()) out += android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0)) to c.getLong(1)
         }
         return out
@@ -364,15 +364,15 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadUpdate(activity: android.content.Context) {
         val u = update ?: return
         if (!activity.packageManager.canRequestPackageInstalls()) {
-            error = "اسمح لـ MKM Frame بتثبيت التحديثات، ثم ارجع واضغط «تحديث الآن» مرة ثانية"
+            error = "اسمح لـ TokPure بتثبيت التحديثات، ثم ارجع واضغط «تحديث الآن» مرة ثانية"
             activity.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:${activity.packageName}")))
             return
         }
         val dm = activity.getSystemService(android.app.DownloadManager::class.java)
         val req = android.app.DownloadManager.Request(android.net.Uri.parse(u.apkUrl))
-            .setTitle("MKM Frame ${u.version}").setMimeType("application/vnd.android.package-archive")
+            .setTitle("TokPure ${u.version}").setMimeType("application/vnd.android.package-archive")
             .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "MKM Frame/MKM_Frame_${u.version}.apk")
+            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "TokPure/TokPure_${u.version}.apk")
         val id = dm.enqueue(req)
         updateDownloading = true
         val app = activity.applicationContext
@@ -483,7 +483,7 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val dir = File(ctx.filesDir, "prepared").apply { mkdirs(); if (!batch || batchIndex <= 1) listFiles()?.forEach { it.delete() } }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val out = File(dir, "MKM_Frame_$stamp.mp4")
+            val out = File(dir, "TokPure_$stamp.mp4")
             withContext(Dispatchers.IO) {
                 val opt = RemuxOptions(referenceTail = method == Method.MKM1, duplicateAudio = method == Method.MKM2)
                 val sound = if (audioJob) SoundPlan(soundUri, soundStartMs, soundEndMs, musicVol, keepOriginal, originalVol,
@@ -675,14 +675,14 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
                         val ov = TextOverlay.render(title.trim(), pos, bm.width, bm.height, 1.25f)
                         android.graphics.Canvas(bm).drawBitmap(ov, null, android.graphics.Rect(0, 0, bm.width, bm.height), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
                     }
-                    val name = "MKM_Cover_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+                    val name = "TokPure_Cover_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
                     val values = ContentValues().apply {
                         put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MKM Frame")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/TokPure")
                     }
                     val u = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("تعذر الحفظ")
                     ctx.contentResolver.openOutputStream(u)!!.use { bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, it) }
-                    "Pictures/MKM Frame/$name"
+                    "Pictures/TokPure/$name"
                 }
             } catch (e: Throwable) { error = "تعذر حفظ الغلاف: ${e.message}" }
         }
@@ -699,11 +699,11 @@ class FrameViewModel(app: Application) : AndroidViewModel(app) {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, f.name)
             put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MKM Frame")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TokPure")
         }
         val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("تعذر الحفظ")
         ctx.contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o, 1 shl 20) } }
-        return "Download/MKM Frame/${f.name}"
+        return "Download/TokPure/${f.name}"
     }
 
     fun verify(auto: Boolean = false, attempt: Int = 0) {

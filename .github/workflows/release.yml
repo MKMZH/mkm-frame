@@ -20,4 +20,4 @@ jobs:
           APK="dist/MKM_Frame_${VER}.apk"
           test -f "$APK"
           if gh release view "v$VER" >/dev/null 2>&1; then echo "v$VER already exists"; exit 0; fi
-          gh release create "v$VER" "$APK" --title "MKM Frame $VER" --notes-file dist/notes.md
+          gh release create "v$VER" "$APK" --title "TokPure $VER" --notes-file dist/notes.md
